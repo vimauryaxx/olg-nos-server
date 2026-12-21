@@ -413,7 +413,7 @@ if grep -q 'CLOUD_ISOLATION_FAILED' "$REPO_ROOT/scripts/startup_node.sh" || grep
   exit 1
 fi
 
-# 11. Phase 4 operational cert presence & EST enrollment hook
+# 11. Phase 4 operational cert presence, validation gate & EST enrollment hook
 OP_DIR="$TMP_DIR/device_certs"
 mkdir -p "$OP_DIR"
 if pki2_has_operational_certs "$OP_DIR"; then
@@ -425,6 +425,26 @@ printf 'key' > "$OP_DIR/key.pem"
 printf 'ca' > "$OP_DIR/operational.ca"
 if ! pki2_has_operational_certs "$OP_DIR"; then
   echo "FAIL: populated device-certs dir must report operational certs present" >&2
+  exit 1
+fi
+# Dummy non-PEM files must NEVER pass operational credential validation (even with real pki2_client)
+if pki2_verify_operational_certs "$PKI2_BIN" "$TMP_DIR/pki2.json" "$FACTORY_MNT" "$OP_DIR" 2>/dev/null; then
+  echo "FAIL: pki2_verify_operational_certs must reject invalid/dummy operational files" >&2
+  exit 1
+fi
+# Valid stub response should succeed, failing stub response should fail
+if ! pki2_verify_operational_certs "$TMP_DIR/pki2_ok" "$TMP_DIR/pki2.json" "$FACTORY_MNT" "$OP_DIR" >/dev/null 2>&1; then
+  echo "FAIL: pki2_verify_operational_certs should succeed when pki2_client --mode verify-operational succeeds" >&2
+  exit 1
+fi
+grep -q -- "--mode verify-operational" "$TMP_DIR/pki2_args.log"
+if pki2_verify_operational_certs "$TMP_DIR/pki2_fail" "$TMP_DIR/pki2.json" "$FACTORY_MNT" "$OP_DIR" >/dev/null 2>&1; then
+  echo "FAIL: pki2_verify_operational_certs should fail when pki2_client --mode verify-operational fails" >&2
+  exit 1
+fi
+# startup_node.sh must gate ucentral-client on pki2_verify_operational_certs, not file presence alone
+if ! grep -q 'pki2_verify_operational_certs' "$REPO_ROOT/scripts/startup_node.sh"; then
+  echo "FAIL: startup_node.sh must call pki2_verify_operational_certs before cloud onboarding" >&2
   exit 1
 fi
 

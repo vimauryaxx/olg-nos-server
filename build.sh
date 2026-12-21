@@ -2723,8 +2723,8 @@ build_iso() {
   pki2_env=$(jq -r '.pki2.environment // "production"' <<< "$MANIFEST_JSON")
   pki2_pub=$(jq -r '.pki2.manufacturing_pubkey // empty' <<< "$MANIFEST_JSON")
 
-  if [[ -z "$pki2_est_url" || ! "$pki2_est_url" =~ ^https://[^/]+ ]]; then
-    err "build.yaml pki2.est_url must be a valid https:// URL (got: '${pki2_est_url}')"
+  if [[ -z "$pki2_est_url" || ! "$pki2_est_url" =~ ^https://[^/]+/\.well-known/est/?$ ]]; then
+    err "build.yaml pki2.est_url must be https://<host[:port]>/.well-known/est (got: '${pki2_est_url}')"
   fi
   if [ "$pki2_env" = "production" ] && [[ "$pki2_est_url" =~ (qa|dev|staging|localhost|127\.0\.0\.1) ]]; then
     err "Production build cannot reference QA/development EST endpoint: ${pki2_est_url}"

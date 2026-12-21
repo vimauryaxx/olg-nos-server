@@ -2,7 +2,11 @@ package pki2
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/x509"
+	"encoding/pem"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -137,5 +141,215 @@ func TestVerifyCertificateChain(t *testing.T) {
 	})
 	if _, err := VerifyCertificateChain(serverOnlyLeaf, nil, rootBundle.Pool, now); err == nil {
 		t.Fatal("expected error when leaf lacks clientAuth EKU")
+	}
+}
+
+func TestVerifyOperationalCredentials(t *testing.T) {
+	now := time.Now().UTC()
+	root := newTestCA(t, "OpenLAN Root CA", false, nil, now)
+	inter := newTestCA(t, "OpenLAN Issuing CA", false, root, now)
+	rogueRoot := newTestCA(t, "Rogue Root CA", false, nil, now)
+
+	writeValidFactory := func(t *testing.T, dir, serial string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir factory: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "birth.ca"), root.PEM, 0o644); err != nil {
+			t.Fatalf("write birth.ca: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "serial.txt"), []byte(serial+"\n"), 0o644); err != nil {
+			t.Fatalf("write serial.txt: %v", err)
+		}
+	}
+
+	writeOpFiles := func(t *testing.T, dir string, certPEM []byte, signer crypto.Signer, keyPEMOverride, caPEM []byte) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir device-certs: %v", err)
+		}
+		if certPEM != nil {
+			_ = os.WriteFile(filepath.Join(dir, "operational.pem"), certPEM, 0o644)
+		}
+		if keyPEMOverride != nil {
+			_ = os.WriteFile(filepath.Join(dir, "key.pem"), keyPEMOverride, 0o600)
+		} else if signer != nil {
+			der, err := x509.MarshalPKCS8PrivateKey(signer)
+			if err != nil {
+				t.Fatalf("marshal private key: %v", err)
+			}
+			_ = os.WriteFile(filepath.Join(dir, "key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+		}
+		if caPEM != nil {
+			_ = os.WriteFile(filepath.Join(dir, "operational.ca"), caPEM, 0o644)
+		}
+	}
+
+	const serial = "089798eeb450"
+	factoryDir := filepath.Join(t.TempDir(), "factory")
+	writeValidFactory(t, factoryDir, serial)
+
+	// Valid production operational credentials (2-year lifetime, intermediate in operational.ca).
+	_, opKeyPEM, opLeafPEM := newTestLeaf(t, leafSpec{
+		CN:        serial,
+		Organization: []string{"OpenLAN"},
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.AddDate(2, 0, 0),
+		KeyUsage:  x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		Parent:    inter,
+	})
+	_, otherKeyPEM, _ := newTestLeaf(t, leafSpec{
+		CN:        serial,
+		Organization: []string{"OpenLAN"},
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.AddDate(2, 0, 0),
+		KeyUsage:  x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		Parent:    inter,
+	})
+
+	validDir := filepath.Join(t.TempDir(), "valid-op")
+	writeOpFiles(t, validDir, opLeafPEM, opKeyPEM, nil, inter.PEM)
+	res, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  validDir,
+		HostEnvironment: EnvProduction,
+		Now:             now,
+	})
+	if err != nil {
+		t.Fatalf("expected valid operational credentials to pass: %v", err)
+	}
+	if res.Serial != serial || res.Environment != string(EnvProduction) {
+		t.Fatalf("unexpected verification result: %+v", res)
+	}
+
+	// Dummy non-PEM files (the exact bug scenario) must be rejected.
+	dummyDir := filepath.Join(t.TempDir(), "dummy")
+	writeOpFiles(t, dummyDir, []byte("cert"), nil, []byte("key"), []byte("ca"))
+	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  dummyDir,
+		HostEnvironment: EnvProduction,
+		Now:             now,
+	}); err == nil {
+		t.Fatal("expected dummy non-PEM operational files to fail validation")
+	}
+
+	// Keypair mismatch must be rejected.
+	mismatchKeyDir := filepath.Join(t.TempDir(), "mismatch-key")
+	writeOpFiles(t, mismatchKeyDir, opLeafPEM, otherKeyPEM, nil, inter.PEM)
+	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  mismatchKeyDir,
+		HostEnvironment: EnvProduction,
+		Now:             now,
+	}); err == nil {
+		t.Fatal("expected mismatched key.pem to fail validation")
+	}
+
+	// Serial / CN mismatch must be rejected.
+	_, wrongSerialKeyPEM, wrongSerialCertPEM := newTestLeaf(t, leafSpec{
+		CN:           "001122334455",
+		Organization: []string{"OpenLAN"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.AddDate(2, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		Parent:       inter,
+	})
+	wrongSerialDir := filepath.Join(t.TempDir(), "wrong-serial")
+	writeOpFiles(t, wrongSerialDir, wrongSerialCertPEM, wrongSerialKeyPEM, nil, inter.PEM)
+	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  wrongSerialDir,
+		HostEnvironment: EnvProduction,
+		Now:             now,
+	}); err == nil {
+		t.Fatal("expected serial mismatch to fail validation")
+	}
+
+	// Rogue CA chain (self-consistent operational.pem + operational.ca not chaining to birth.ca) must be rejected.
+	_, rogueKeyPEM, rogueCertPEM := newTestLeaf(t, leafSpec{
+		CN:           serial,
+		Organization: []string{"OpenLAN"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.AddDate(2, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		Parent:       rogueRoot,
+	})
+	rogueDir := filepath.Join(t.TempDir(), "rogue-ca")
+	writeOpFiles(t, rogueDir, rogueCertPEM, rogueKeyPEM, nil, rogueRoot.PEM)
+	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  rogueDir,
+		HostEnvironment: EnvProduction,
+		Now:             now,
+	}); err == nil {
+		t.Fatal("expected rogue CA operational credentials to fail validation")
+	}
+
+	// Missing clientAuth EKU must be rejected.
+	_, noEKUKeyPEM, noEKUCertPEM := newTestLeaf(t, leafSpec{
+		CN:           serial,
+		Organization: []string{"OpenLAN"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.AddDate(2, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		Parent:       inter,
+	})
+	noEKUDir := filepath.Join(t.TempDir(), "no-eku")
+	writeOpFiles(t, noEKUDir, noEKUCertPEM, noEKUKeyPEM, nil, inter.PEM)
+	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  noEKUDir,
+		HostEnvironment: EnvProduction,
+		Now:             now,
+	}); err == nil {
+		t.Fatal("expected certificate without clientAuth EKU to fail validation")
+	}
+
+	// Expired operational certificate must be rejected.
+	_, expiredKeyPEM, expiredCertPEM := newTestLeaf(t, leafSpec{
+		CN:           serial,
+		Organization: []string{"OpenLAN"},
+		NotBefore:    now.AddDate(-3, 0, 0),
+		NotAfter:     now.Add(-time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		Parent:       inter,
+	})
+	expiredDir := filepath.Join(t.TempDir(), "expired")
+	writeOpFiles(t, expiredDir, expiredCertPEM, expiredKeyPEM, nil, inter.PEM)
+	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  expiredDir,
+		HostEnvironment: EnvProduction,
+		Now:             now,
+	}); err == nil {
+		t.Fatal("expected expired operational certificate to fail validation")
+	}
+
+	// Birth-profile lifetime (15 years) in operational slot must be rejected by ProfileOperational.
+	_, birthLifeKeyPEM, birthLifeCertPEM := newTestLeaf(t, leafSpec{
+		CN:           serial,
+		Organization: []string{"OpenLAN"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.AddDate(15, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		Parent:       inter,
+	})
+	birthLifeDir := filepath.Join(t.TempDir(), "birth-lifetime")
+	writeOpFiles(t, birthLifeDir, birthLifeCertPEM, birthLifeKeyPEM, nil, inter.PEM)
+	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  birthLifeDir,
+		HostEnvironment: EnvProduction,
+		Now:             now,
+	}); err == nil {
+		t.Fatal("expected operational cert with 15-year birth lifetime to fail ProfileOperational validation")
 	}
 }

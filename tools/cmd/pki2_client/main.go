@@ -23,7 +23,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	fs := flag.NewFlagSet("pki2_client", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	mode := fs.String("mode", "", "Operation mode (supported: verify-factory, validate-config, enroll, reenroll)")
+	mode := fs.String("mode", "", "Operation mode (supported: verify-factory, verify-operational, validate-config, enroll, reenroll)")
 	factoryDir := fs.String("factory-dir", pki2.DefaultFactoryDir, "Factory credentials directory")
 	deviceCertsDir := fs.String("device-certs-dir", pki2.DefaultDeviceCertsDir, "Operational device certificates directory")
 	mfgPubKey := fs.String("manufacturing-pubkey", pki2.DefaultManufacturingPubKey, "Trusted manufacturing public key PEM path")
@@ -45,14 +45,16 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	switch strings.TrimSpace(*mode) {
 	case "validate-config":
 		return runValidateConfig(*hostCfgPath, *mfgPubKey, *validateMfgPub, *output, stdout, stderr)
+	case "verify-operational":
+		return runVerifyOperational(*factoryDir, *deviceCertsDir, *hostCfgPath, *envFlag, *output, stdout, stderr)
 	case "enroll", "reenroll":
 		return runESTMode(strings.TrimSpace(*mode) == "reenroll", *estURL, *hostCfgPath, *factoryDir, *deviceCertsDir, *envFlag, *skipEgress, *output, stdout, stderr)
 	case "verify-factory":
 	case "":
-		fmt.Fprintln(stderr, "pki2_client: --mode is required (supported: verify-factory, validate-config, enroll, reenroll)")
+		fmt.Fprintln(stderr, "pki2_client: --mode is required (supported: verify-factory, verify-operational, validate-config, enroll, reenroll)")
 		return 2
 	default:
-		fmt.Fprintf(stderr, "pki2_client: unsupported mode %q (supported: verify-factory, validate-config, enroll, reenroll)\n", *mode)
+		fmt.Fprintf(stderr, "pki2_client: unsupported mode %q (supported: verify-factory, verify-operational, validate-config, enroll, reenroll)\n", *mode)
 		return 2
 	}
 
@@ -152,6 +154,43 @@ func runESTMode(
 		}
 	case "text", "":
 		fmt.Fprintf(stdout, "EST %s successful for serial %s\n", res.Mode, res.Serial)
+	default:
+		fmt.Fprintf(stderr, "pki2_client: unsupported --output format %q\n", output)
+		return 2
+	}
+	return 0
+}
+
+func runVerifyOperational(
+	factoryDir, deviceCertsDir, hostCfgPath, envFlag, output string,
+	stdout, stderr io.Writer,
+) int {
+	effectiveEnv, err := resolveEffectiveEnvironment(hostCfgPath, envFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", pki2.ErrCodeEnvironmentMismatch, err)
+		return 1
+	}
+
+	res, err := pki2.VerifyOperationalCredentials(pki2.OperationalVerificationOptions{
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  deviceCertsDir,
+		HostEnvironment: effectiveEnv,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "OPERATIONAL_VERIFICATION_FAILED: %v\n", err)
+		return 1
+	}
+
+	switch strings.ToLower(strings.TrimSpace(output)) {
+	case "json":
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(res); err != nil {
+			fmt.Fprintf(stderr, "pki2_client: encode operational JSON output: %v\n", err)
+			return 1
+		}
+	case "text", "":
+		fmt.Fprintf(stdout, "Operational credentials verified for serial %s\n", res.Serial)
 	default:
 		fmt.Fprintf(stderr, "pki2_client: unsupported --output format %q\n", output)
 		return 2

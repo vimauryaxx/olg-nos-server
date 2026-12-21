@@ -121,7 +121,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// ResolveESTBaseURL normalizes an EST server URL or host:port into https://<host[:port]>/.well-known/est.
+// ResolveESTBaseURL validates and normalizes an EST base URL (https://<host[:port]>/.well-known/est).
 // Precedence: explicit override -> $EST_SERVER -> immutable runtime config (config.json).
 func ResolveESTBaseURL(explicitOverride, hostConfigPath string) (string, error) {
 	raw := strings.TrimSpace(explicitOverride)
@@ -135,29 +135,11 @@ func ResolveESTBaseURL(explicitOverride, hostConfigPath string) (string, error) 
 		}
 		raw = cfg.ESTURL
 	}
-	if raw == "" {
-		return "", errors.New("est: EST server URL is empty")
-	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	u, err := url.Parse(raw)
+	norm, err := ValidateESTBaseURL(raw)
 	if err != nil {
-		return "", fmt.Errorf("est: invalid EST URL %q: %w", raw, err)
+		return "", fmt.Errorf("est: %w", err)
 	}
-	if !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
-		return "", fmt.Errorf("est: EST URL %q must use https:// with a valid host", raw)
-	}
-	u.Scheme = "https"
-	u.RawQuery = ""
-	u.Fragment = ""
-	trimmedPath := strings.TrimRight(u.Path, "/")
-	if trimmedPath == "" {
-		u.Path = "/.well-known/est"
-	} else {
-		u.Path = trimmedPath
-	}
-	return u.String(), nil
+	return norm, nil
 }
 
 // checkDefaultRouteGateway parses /proc/net/route to verify a default route (0.0.0.0/0)

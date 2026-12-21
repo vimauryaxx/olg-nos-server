@@ -254,3 +254,88 @@ func TestPKI2ClientValidateConfigCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestPKI2ClientVerifyOperationalCLI(t *testing.T) {
+	factoryDir, _, _, _, hostCfgPath := setupCLITestEnv(t, "production")
+	deviceDir := filepath.Join(t.TempDir(), "device-certs")
+	_ = os.MkdirAll(deviceDir, 0o755)
+
+	// Invalid dummy files must fail with non-zero exit code.
+	_ = os.WriteFile(filepath.Join(deviceDir, "operational.pem"), []byte("cert"), 0o644)
+	_ = os.WriteFile(filepath.Join(deviceDir, "key.pem"), []byte("key"), 0o600)
+	_ = os.WriteFile(filepath.Join(deviceDir, "operational.ca"), []byte("ca"), 0o644)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"--mode", "verify-operational",
+		"--factory-dir", factoryDir,
+		"--device-certs-dir", deviceDir,
+		"--host-config", hostCfgPath,
+		"--output", "json",
+	}, &stdout, &stderr, stubInspector{})
+	if code == 0 {
+		t.Fatalf("expected verify-operational to reject dummy files, stdout=%s", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "OPERATIONAL_VERIFICATION_FAILED") {
+		t.Fatalf("expected OPERATIONAL_VERIFICATION_FAILED on stderr, got: %s", stderr.String())
+	}
+
+	// Sign a valid operational certificate chaining to factory birth.ca.
+	now := time.Now().UTC()
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(10),
+		Subject:               pkix.Name{CommonName: "OpenLAN Root CA", Organization: []string{"OpenLAN"}},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.AddDate(25, 0, 0),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	_ = os.Chmod(filepath.Join(factoryDir, "birth.ca"), 0o644)
+	if err := os.WriteFile(filepath.Join(factoryDir, "birth.ca"), caPEM, 0o644); err != nil {
+		t.Fatalf("write birth.ca: %v", err)
+	}
+
+	opKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	opTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(11),
+		Subject:               pkix.Name{CommonName: "089798eeb450", Organization: []string{"OpenLAN"}},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.AddDate(2, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+	}
+	opDER, _ := x509.CreateCertificate(rand.Reader, opTmpl, caCert, &opKey.PublicKey, caKey)
+	opPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: opDER})
+	opKeyDER, _ := x509.MarshalECPrivateKey(opKey)
+	opKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: opKeyDER})
+
+	_ = os.WriteFile(filepath.Join(deviceDir, "operational.pem"), opPEM, 0o644)
+	_ = os.WriteFile(filepath.Join(deviceDir, "key.pem"), opKeyPEM, 0o600)
+	_ = os.WriteFile(filepath.Join(deviceDir, "operational.ca"), caPEM, 0o644)
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"--mode", "verify-operational",
+		"--factory-dir", factoryDir,
+		"--device-certs-dir", deviceDir,
+		"--host-config", hostCfgPath,
+		"--output", "json",
+	}, &stdout, &stderr, stubInspector{})
+	if code != 0 {
+		t.Fatalf("expected valid operational credentials to pass verify-operational, got code=%d stderr=%s", code, stderr.String())
+	}
+	var res pki2.OperationalVerificationResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal verify-operational JSON: %v", err)
+	}
+	if res.Serial != "089798eeb450" {
+		t.Fatalf("unexpected serial in result: %+v", res)
+	}
+}

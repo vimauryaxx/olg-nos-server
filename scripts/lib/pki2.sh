@@ -156,9 +156,43 @@ pki2_should_write_interface_map() {
 
 # pki2_has_operational_certs <device_certs_dir>
 # Returns 0 if operational.pem, key.pem, and operational.ca exist and are non-empty.
+# Note: existence only indicates whether enrollment may be skipped; callers MUST still
+# validate credentials with pki2_verify_operational_certs before starting cloud onboarding.
 pki2_has_operational_certs() {
   local dir="${1:-/etc/olg/device-certs}"
   [ -s "$dir/operational.pem" ] && [ -s "$dir/key.pem" ] && [ -s "$dir/operational.ca" ]
+}
+
+# pki2_verify_operational_certs <bin_path> <config_file> <factory_dir> <device_certs_dir>
+# Performs full cryptographic and policy validation of existing operational credentials.
+pki2_verify_operational_certs() {
+  local bin_path="${1:-}"
+  local cfg_file="${2:-}"
+  local factory_dir="${3:-/etc/olg/factory}"
+  local device_dir="${4:-/etc/olg/device-certs}"
+
+  if [ -z "$bin_path" ] || [ ! -x "$bin_path" ]; then
+    log_error "PKI 2.0 pki2_client binary was not found; cannot validate operational credentials."
+    return 1
+  fi
+
+  local err_file out_json err_msg serial
+  err_file=$(mktemp)
+  if out_json=$("$bin_path" --mode verify-operational --factory-dir "$factory_dir" --host-config "$cfg_file" --device-certs-dir "$device_dir" --output json 2>"$err_file"); then
+    rm -f "$err_file"
+    serial=$(jq -r '.serial // empty' <<< "$out_json" 2>/dev/null || true)
+    if [ -n "$serial" ]; then
+      log_info "PKI 2.0 operational credentials verified (serial: $serial) [OK]." >&2
+      return 0
+    fi
+    log_error "PKI 2.0 operational credential verification returned empty serial; blocking cloud onboarding."
+    return 1
+  fi
+
+  err_msg=$(cat "$err_file" 2>/dev/null || true)
+  rm -f "$err_file"
+  log_error "PKI 2.0 operational credential verification failed: ${err_msg:-unknown error}"
+  return 1
 }
 
 # pki2_enroll_operational <bin_path> <config_file> <factory_dir> <device_certs_dir>

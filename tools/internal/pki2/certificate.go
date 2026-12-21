@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -174,4 +175,103 @@ func VerifyCertificateChain(leaf *x509.Certificate, intermediates []*x509.Certif
 		return nil, fmt.Errorf("pki2: certificate chain verification failed: %w", err)
 	}
 	return chains, nil
+}
+
+// OperationalVerificationOptions configures VerifyOperationalCredentials.
+type OperationalVerificationOptions struct {
+	FactoryDir      string
+	DeviceCertsDir  string
+	HostEnvironment Environment
+	Now             time.Time
+}
+
+// OperationalVerificationResult describes validated operational device credentials.
+type OperationalVerificationResult struct {
+	Serial         string `json:"serial"`
+	Environment    string `json:"environment"`
+	OperationalPEM string `json:"operational_pem"`
+	OperationalCA  string `json:"operational_ca"`
+	PrivateKeyPath string `json:"private_key_path"`
+	NotBefore      string `json:"not_before"`
+	NotAfter       string `json:"not_after"`
+}
+
+// VerifyOperationalCredentials performs full cryptographic and policy validation of
+// existing operational credentials on disk against the authenticated factory identity
+// (birth.ca trust anchor and serial.txt) and host environment.
+func VerifyOperationalCredentials(opts OperationalVerificationOptions) (*OperationalVerificationResult, error) {
+	factoryDir := strings.TrimSpace(opts.FactoryDir)
+	if factoryDir == "" {
+		factoryDir = DefaultFactoryDir
+	}
+	deviceDir := strings.TrimSpace(opts.DeviceCertsDir)
+	if deviceDir == "" {
+		deviceDir = DefaultDeviceCertsDir
+	}
+	env, err := ParseEnvironment(string(opts.HostEnvironment))
+	if err != nil {
+		return nil, fmt.Errorf("pki2: invalid host environment: %w", err)
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	birthCA, err := LoadCABundle(filepath.Join(factoryDir, "birth.ca"), env)
+	if err != nil {
+		return nil, fmt.Errorf("pki2: load factory birth.ca: %w", err)
+	}
+	serialBytes, err := os.ReadFile(filepath.Join(factoryDir, "serial.txt"))
+	if err != nil {
+		return nil, fmt.Errorf("pki2: read factory serial.txt: %w", err)
+	}
+	serial, err := NormalizeSerial(string(serialBytes))
+	if err != nil {
+		return nil, fmt.Errorf("pki2: invalid factory serial: %w", err)
+	}
+
+	opPEMPath := filepath.Join(deviceDir, "operational.pem")
+	opCAPath := filepath.Join(deviceDir, "operational.ca")
+	keyPEMPath := filepath.Join(deviceDir, "key.pem")
+
+	leaf, opIntermediates, err := LoadCertificateFile(opPEMPath)
+	if err != nil {
+		return nil, fmt.Errorf("pki2: load operational.pem: %w", err)
+	}
+	opKey, err := LoadPrivateKeyFile(keyPEMPath)
+	if err != nil {
+		return nil, fmt.Errorf("pki2: load operational key.pem: %w", err)
+	}
+	opCABundle, err := LoadCABundle(opCAPath, env)
+	if err != nil {
+		return nil, fmt.Errorf("pki2: load operational.ca: %w", err)
+	}
+
+	intermediates := make([]*x509.Certificate, 0, len(opIntermediates)+len(opCABundle.Certificates))
+	intermediates = append(intermediates, opIntermediates...)
+	intermediates = append(intermediates, opCABundle.Certificates...)
+
+	if err := ValidateCredentials(CredentialValidationOptions{
+		ValidationOptions: ValidationOptions{
+			Profile:        ProfileOperational,
+			Leaf:           leaf,
+			Intermediates:  intermediates,
+			Trust:          birthCA,
+			ExpectedSerial: serial,
+			Now:            now,
+		},
+		PrivateKey: opKey,
+	}); err != nil {
+		return nil, fmt.Errorf("pki2: operational credential validation failed: %w", err)
+	}
+
+	return &OperationalVerificationResult{
+		Serial:         serial,
+		Environment:    string(env),
+		OperationalPEM: opPEMPath,
+		OperationalCA:  opCAPath,
+		PrivateKeyPath: keyPEMPath,
+		NotBefore:      leaf.NotBefore.UTC().Format(time.RFC3339),
+		NotAfter:       leaf.NotAfter.UTC().Format(time.RFC3339),
+	}, nil
 }

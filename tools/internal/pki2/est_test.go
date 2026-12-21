@@ -26,7 +26,7 @@ import (
 func TestResolveESTBaseURL(t *testing.T) {
 	cfgPath := writeTempFile(t, "config.json", []byte(`{"est_url":"https://cfg.est.example:8443/.well-known/est","environment":"production"}`))
 
-	got, err := ResolveESTBaseURL("est.override.example:443", cfgPath)
+	got, err := ResolveESTBaseURL("https://est.override.example:443/.well-known/est/", cfgPath)
 	if err != nil || got != "https://est.override.example:443/.well-known/est" {
 		t.Fatalf("override failed: got=%q err=%v", got, err)
 	}
@@ -43,8 +43,33 @@ func TestResolveESTBaseURL(t *testing.T) {
 		t.Fatalf("config fallback failed: got=%q err=%v", got, err)
 	}
 
-	if _, err := ResolveESTBaseURL("http://insecure.example", cfgPath); err == nil {
-		t.Fatal("expected http:// EST URL to be rejected")
+	// Required URL contract test matrix
+	validURLs := []struct {
+		in   string
+		want string
+	}{
+		{"https://est.example.com/.well-known/est", "https://est.example.com/.well-known/est"},
+		{"https://est.example.com/.well-known/est/", "https://est.example.com/.well-known/est"},
+	}
+	for _, tc := range validURLs {
+		got, err := ResolveESTBaseURL(tc.in, cfgPath)
+		if err != nil || got != tc.want {
+			t.Fatalf("expected %q -> %q, got %q (err=%v)", tc.in, tc.want, got, err)
+		}
+	}
+
+	invalidURLs := []string{
+		"https://est.example.com",
+		"https://est.example.com/",
+		"https://est.example.com/random/path",
+		"https://est.example.com/api",
+		"http://est.example.com/.well-known/est",
+		"est.example.com:443",
+	}
+	for _, bad := range invalidURLs {
+		if _, err := ResolveESTBaseURL(bad, cfgPath); err == nil {
+			t.Fatalf("expected invalid EST URL %q to be rejected", bad)
+		}
 	}
 }
 

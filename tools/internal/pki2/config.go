@@ -26,6 +26,30 @@ type rawPKI2Config struct {
 	Environment *string `json:"environment"`
 }
 
+// ValidateESTBaseURL validates and normalizes an RFC 7030 EST base URL.
+// Contract: est_url must be https://<host[:port]>/.well-known/est (with optional trailing slash,
+// normalized without trailing slash, and no query or fragment).
+func ValidateESTBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("est_url cannot be empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
+		return "", fmt.Errorf("invalid est_url %q (must be https://<host>/.well-known/est)", trimmed)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("invalid est_url %q (query/fragment not permitted)", trimmed)
+	}
+	normPath := strings.TrimRight(u.Path, "/")
+	if normPath != "/.well-known/est" {
+		return "", fmt.Errorf("invalid est_url %q (path must be /.well-known/est)", trimmed)
+	}
+	u.Scheme = "https"
+	u.Path = normPath
+	return u.String(), nil
+}
+
 // LoadPKI2Config strictly loads and validates the immutable PKI 2.0 JSON configuration.
 // Missing, malformed, symlinked, or incomplete configs always return an error (fail closed).
 func LoadPKI2Config(path string) (*PKI2Config, error) {
@@ -76,17 +100,13 @@ func LoadPKI2Config(path string) (*PKI2Config, error) {
 	if raw.ESTURL == nil {
 		return nil, fmt.Errorf("pki2: runtime config %q missing required \"est_url\" field", path)
 	}
-	trimmedURL := strings.TrimSpace(*raw.ESTURL)
-	if trimmedURL == "" {
-		return nil, fmt.Errorf("pki2: runtime config %q \"est_url\" cannot be empty", path)
-	}
-	u, err := url.Parse(trimmedURL)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
-		return nil, fmt.Errorf("pki2: runtime config %q invalid \"est_url\" %q (must be https://...)", path, trimmedURL)
+	normURL, err := ValidateESTBaseURL(*raw.ESTURL)
+	if err != nil {
+		return nil, fmt.Errorf("pki2: runtime config %q: %w", path, err)
 	}
 
 	cfg := &PKI2Config{
-		ESTURL: trimmedURL,
+		ESTURL: normURL,
 	}
 
 	if raw.Environment != nil {

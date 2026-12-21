@@ -384,6 +384,17 @@ func loadClientTLSCert(opts ESTClientOptions, isReenroll bool) (tls.Certificate,
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("est: read mTLS cert %q: %w", certPath, err)
 	}
+	if isReenroll {
+		caPath := filepath.Join(opts.DeviceCertsDir, "operational.ca")
+		caPEM, caErr := os.ReadFile(caPath)
+		if caErr != nil && !os.IsNotExist(caErr) {
+			return tls.Certificate{}, fmt.Errorf("est: read mTLS CA chain %q: %w", caPath, caErr)
+		}
+		if len(bytes.TrimSpace(caPEM)) > 0 {
+			certPEM = append(append([]byte{}, certPEM...), '\n')
+			certPEM = append(certPEM, caPEM...)
+		}
+	}
 	keyPEM, err := os.ReadFile(keyPath)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("est: read mTLS key %q: %w", keyPath, err)
@@ -580,6 +591,10 @@ func installOperationalCredentials(
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", "", fmt.Errorf("est: mkdir %q: %w", dir, err)
 	}
+	generationsDir := filepath.Join(dir, "generations")
+	if err := os.MkdirAll(generationsDir, 0o755); err != nil {
+		return "", "", "", fmt.Errorf("est: mkdir %q: %w", generationsDir, err)
+	}
 
 	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
 	var caBuf bytes.Buffer
@@ -587,26 +602,106 @@ func installOperationalCredentials(
 		caBuf.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw}))
 	}
 
+	// Stage the complete credential set in an isolated temporary directory first so an
+	// interrupted write never mutates the active generation or mixes keys/certs.
+	stageDir, err := os.MkdirTemp(generationsDir, ".staging-*")
+	if err != nil {
+		return "", "", "", fmt.Errorf("est: create staging generation in %q: %w", generationsDir, err)
+	}
+	if err := os.Chmod(stageDir, 0o755); err != nil {
+		_ = os.RemoveAll(stageDir)
+		return "", "", "", fmt.Errorf("est: chmod staging generation %q: %w", stageDir, err)
+	}
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	if err := writeAtomicFile(filepath.Join(stageDir, "key.pem"), keyPEM, 0o600); err != nil {
+		return "", "", "", err
+	}
+	if err := writeAtomicFile(filepath.Join(stageDir, "operational.pem"), leafPEM, 0o644); err != nil {
+		return "", "", "", err
+	}
+	if err := writeAtomicFile(filepath.Join(stageDir, "operational.ca"), caBuf.Bytes(), 0o644); err != nil {
+		return "", "", "", err
+	}
+	if err := syncDir(stageDir); err != nil {
+		return "", "", "", err
+	}
+
+	genName := nextGenerationName(generationsDir)
+	genDir := filepath.Join(generationsDir, genName)
+	if err := os.Rename(stageDir, genDir); err != nil {
+		return "", "", "", fmt.Errorf("est: activate generation dir %q: %w", genDir, err)
+	}
+	cleanupStage = false
+	if err := syncDir(generationsDir); err != nil {
+		return "", "", "", err
+	}
+
+	// Atomically switch the `current` symlink so operational.pem, operational.ca, and key.pem
+	// transition together as a single generation.
+	if err := replaceSymlink(filepath.Join("generations", genName), filepath.Join(dir, "current")); err != nil {
+		return "", "", "", err
+	}
+
 	opPEMPath := filepath.Join(dir, "operational.pem")
 	opCAPath := filepath.Join(dir, "operational.ca")
 	keyPEMPath := filepath.Join(dir, "key.pem")
-
-	if err := writeAtomicFile(keyPEMPath, keyPEM, 0o600); err != nil {
-		return "", "", "", err
+	for _, link := range []struct {
+		name   string
+		target string
+	}{
+		{name: "operational.pem", target: filepath.Join("current", "operational.pem")},
+		{name: "operational.ca", target: filepath.Join("current", "operational.ca")},
+		{name: "key.pem", target: filepath.Join("current", "key.pem")},
+		{name: "cert.pem", target: filepath.Join("current", "operational.pem")},
+		{name: "ca.pem", target: filepath.Join("current", "operational.ca")},
+	} {
+		linkPath := filepath.Join(dir, link.name)
+		if existing, err := os.Readlink(linkPath); err == nil && existing == link.target {
+			continue
+		}
+		if err := replaceSymlink(link.target, linkPath); err != nil {
+			return "", "", "", err
+		}
 	}
-	if err := writeAtomicFile(opPEMPath, leafPEM, 0o644); err != nil {
-		return "", "", "", err
-	}
-	if err := writeAtomicFile(opCAPath, caBuf.Bytes(), 0o644); err != nil {
-		return "", "", "", err
-	}
-	if err := replaceSymlink("operational.pem", filepath.Join(dir, "cert.pem")); err != nil {
-		return "", "", "", err
-	}
-	if err := replaceSymlink("operational.ca", filepath.Join(dir, "ca.pem")); err != nil {
+	if err := syncDir(dir); err != nil {
 		return "", "", "", err
 	}
 	return opPEMPath, opCAPath, keyPEMPath, nil
+}
+
+func nextGenerationName(generationsDir string) string {
+	entries, err := os.ReadDir(generationsDir)
+	if err != nil {
+		return "001"
+	}
+	maxGen := 0
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		if n, err := strconv.Atoi(entry.Name()); err == nil && n > maxGen {
+			maxGen = n
+		}
+	}
+	return fmt.Sprintf("%03d", maxGen+1)
+}
+
+func syncDir(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("est: open dir %q for sync: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("est: fsync dir %q: %w", path, err)
+	}
+	return nil
 }
 
 func writeAtomicFile(path string, data []byte, mode os.FileMode) error {

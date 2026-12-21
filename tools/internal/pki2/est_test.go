@@ -264,7 +264,6 @@ func TestEnrollAndReenrollWithMockESTServer(t *testing.T) {
 
 	clientCAPool := x509.NewCertPool()
 	clientCAPool.AddCert(rootCA.Cert)
-	clientCAPool.AddCert(intCA.Cert)
 
 	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = &tls.Config{
@@ -305,13 +304,16 @@ func TestEnrollAndReenrollWithMockESTServer(t *testing.T) {
 	if err != nil || keyInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("expected key.pem 0600, got err=%v mode=%v", err, keyInfo)
 	}
-	for _, link := range []string{"cert.pem", "ca.pem"} {
+	for _, link := range []string{"current", "operational.pem", "operational.ca", "key.pem", "cert.pem", "ca.pem"} {
 		if target, err := os.Readlink(filepath.Join(deviceDir, link)); err != nil || target == "" {
 			t.Fatalf("expected symlink %s, got target=%q err=%v", link, target, err)
 		}
 	}
+	if target, err := os.Readlink(filepath.Join(deviceDir, "current")); err != nil || target != filepath.Join("generations", "001") {
+		t.Fatalf("expected current -> generations/001 after enroll, got target=%q err=%v", target, err)
+	}
 
-	// Now test /simplereenroll authenticating with operational.pem + key.pem.
+	// Now test /simplereenroll authenticating with operational.pem + operational.ca + key.pem.
 	res2, err := ReenrollOperational(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("ReenrollOperational failed: %v", err)
@@ -321,6 +323,9 @@ func TestEnrollAndReenrollWithMockESTServer(t *testing.T) {
 	}
 	if res2.Mode != "reenroll" || res2.Serial != serial {
 		t.Fatalf("unexpected reenroll result: %+v", res2)
+	}
+	if target, err := os.Readlink(filepath.Join(deviceDir, "current")); err != nil || target != filepath.Join("generations", "002") {
+		t.Fatalf("expected current -> generations/002 after reenroll, got target=%q err=%v", target, err)
 	}
 }
 

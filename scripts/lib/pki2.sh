@@ -154,6 +154,41 @@ pki2_should_write_interface_map() {
   [ "$factory_verified" = "true" ]
 }
 
+# pki2_has_operational_certs <device_certs_dir>
+# Returns 0 if operational.pem, key.pem, and operational.ca exist and are non-empty.
+pki2_has_operational_certs() {
+  local dir="${1:-/etc/olg/device-certs}"
+  [ -s "$dir/operational.pem" ] && [ -s "$dir/key.pem" ] && [ -s "$dir/operational.ca" ]
+}
+
+# pki2_enroll_operational <bin_path> <config_file> <factory_dir> <device_certs_dir>
+# Runs Phase 4 initial EST enrollment (/simpleenroll) after VyOS WAN routing is up.
+pki2_enroll_operational() {
+  local bin_path="${1:-}"
+  local cfg_file="${2:-}"
+  local factory_dir="${3:-/etc/olg/factory}"
+  local device_dir="${4:-/etc/olg/device-certs}"
+
+  if [ -z "$bin_path" ] || [ ! -x "$bin_path" ]; then
+    log_error "PKI 2.0 pki2_client binary was not found; skipping EST enrollment."
+    return 1
+  fi
+
+  log_info "Running Phase 4 EST operational enrollment via $bin_path..." >&2
+  local err_file out_json err_msg
+  err_file=$(mktemp)
+  if out_json=$("$bin_path" --mode enroll --factory-dir "$factory_dir" --host-config "$cfg_file" --device-certs-dir "$device_dir" --output json 2>"$err_file"); then
+    rm -f "$err_file"
+    log_info "EST enrollment completed successfully for $(jq -r '.serial // "unknown"' <<< "$out_json" 2>/dev/null || echo "appliance") [OK]." >&2
+    return 0
+  fi
+
+  err_msg=$(cat "$err_file" 2>/dev/null || true)
+  rm -f "$err_file"
+  log_error "EST operational enrollment failed: ${err_msg:-unknown error}"
+  return 1
+}
+
 # pki2_apply_ucentral_lifecycle <compose_file> <factory_verified>
 pki2_apply_ucentral_lifecycle() {
   local compose_file="${1:-}"

@@ -1,0 +1,381 @@
+package pki2
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestResolveESTBaseURL(t *testing.T) {
+	cfgPath := writeTempFile(t, "config.json", []byte(`{"est_url":"https://cfg.est.example:8443/.well-known/est","environment":"production"}`))
+
+	got, err := ResolveESTBaseURL("est.override.example:443", cfgPath)
+	if err != nil || got != "https://est.override.example:443/.well-known/est" {
+		t.Fatalf("override failed: got=%q err=%v", got, err)
+	}
+
+	t.Setenv("EST_SERVER", "https://env.est.example/.well-known/est/")
+	got, err = ResolveESTBaseURL("", cfgPath)
+	if err != nil || got != "https://env.est.example/.well-known/est" {
+		t.Fatalf("env override failed: got=%q err=%v", got, err)
+	}
+
+	t.Setenv("EST_SERVER", "")
+	got, err = ResolveESTBaseURL("", cfgPath)
+	if err != nil || got != "https://cfg.est.example:8443/.well-known/est" {
+		t.Fatalf("config fallback failed: got=%q err=%v", got, err)
+	}
+
+	if _, err := ResolveESTBaseURL("http://insecure.example", cfgPath); err == nil {
+		t.Fatal("expected http:// EST URL to be rejected")
+	}
+}
+
+func TestPKCS7RoundTripAndRFC8951(t *testing.T) {
+	ca := newTestCA(t, "OpenLAN Test Root CA", true, nil, time.Now().UTC())
+	der, err := EncodePKCS7CertsOnly([]*x509.Certificate{ca.Cert})
+	if err != nil {
+		t.Fatalf("EncodePKCS7CertsOnly: %v", err)
+	}
+	b64 := base64.StdEncoding.EncodeToString(der)
+	wrapped := "  " + b64[:16] + "\r\n" + b64[16:] + "\n"
+
+	decoded, err := DecodeBase64Body([]byte(wrapped))
+	if err != nil {
+		t.Fatalf("DecodeBase64Body: %v", err)
+	}
+	certs, err := ParsePKCS7CertsOnly(decoded)
+	if err != nil || len(certs) != 1 || !certs[0].Equal(ca.Cert) {
+		t.Fatalf("ParsePKCS7CertsOnly mismatch: certs=%d err=%v", len(certs), err)
+	}
+
+	if _, err := DecodeBase64Body([]byte("not-valid-base64!!!")); err == nil {
+		t.Fatal("expected invalid base64 error")
+	}
+	if _, err := ParsePKCS7CertsOnly([]byte{0x01, 0x02}); err == nil {
+		t.Fatal("expected invalid DER error")
+	}
+}
+
+func TestVerifyWANEgressBackoffAndSuccess(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var attempts atomic.Int32
+	var sleeps []time.Duration
+	now := time.Unix(1700000000, 0).UTC()
+
+	opts := ESTClientOptions{
+		ExpectedGateway: "192.168.254.1",
+		EgressTimeout:   30 * time.Second,
+		InitialBackoff:  2 * time.Second,
+		MaxBackoff:      8 * time.Second,
+		Now:             func() time.Time { return now },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			now = now.Add(d)
+			return nil
+		},
+		RouteChecker: func(gw string) error {
+			if gw != "192.168.254.1" {
+				t.Fatalf("unexpected gateway %q", gw)
+			}
+			if attempts.Add(1) < 3 {
+				return errors.New("no route yet")
+			}
+			return nil
+		},
+		DNSResolver: func(_ context.Context, host string) ([]string, error) {
+			return []string{"127.0.0.1"}, nil
+		},
+	}
+
+	if err := VerifyWANEgress(context.Background(), srv.URL+"/.well-known/est", srv.Client(), opts); err != nil {
+		t.Fatalf("VerifyWANEgress failed: %v", err)
+	}
+	if len(sleeps) != 2 || sleeps[0] != 2*time.Second || sleeps[1] != 4*time.Second {
+		t.Fatalf("expected exponential backoff [2s, 4s], got %v", sleeps)
+	}
+}
+
+func TestEnrollAndReenrollWithMockESTServer(t *testing.T) {
+	now := time.Now().UTC()
+	rootCA := newTestCA(t, "OpenLAN Production Root CA", true, nil, now)
+	intCA := newTestCA(t, "OpenLAN Production Issuing CA", true, rootCA, now)
+
+	serial := "089798eeb450"
+	birthKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	birthCert, _, birthPEM := newTestLeaf(t, leafSpec{
+		CN:        serial,
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.AddDate(15, 0, 0),
+		KeyUsage:  x509.KeyUsageDigitalSignature,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		SigAlg:    x509.ECDSAWithSHA256,
+		SignerKey: birthKey,
+		Parent:    intCA,
+	})
+
+	rootDir := t.TempDir()
+	factoryDir := filepath.Join(rootDir, "etc/olg/factory")
+	deviceDir := filepath.Join(rootDir, "etc/olg/device-certs")
+	cfgPath := filepath.Join(rootDir, "usr/share/olg/pki2/config.json")
+	if err := os.MkdirAll(factoryDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	birthChainPEM := append(birthPEM, intCA.PEM...)
+	birthKeyDER, _ := x509.MarshalPKCS8PrivateKey(birthKey)
+	birthKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: birthKeyDER})
+
+	_ = os.WriteFile(filepath.Join(factoryDir, "birth.ca"), rootCA.PEM, 0o444)
+	_ = os.WriteFile(filepath.Join(factoryDir, "birth.crt"), birthChainPEM, 0o444)
+	_ = os.WriteFile(filepath.Join(factoryDir, "birth.key"), birthKeyPEM, 0o400)
+	_ = os.WriteFile(filepath.Join(factoryDir, "serial.txt"), []byte(serial+"\n"), 0o444)
+
+	var enrollPolls atomic.Int32
+	var sawBirthMTLS, sawOpMTLS atomic.Bool
+	var issuedSerials atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/est/cacerts", func(w http.ResponseWriter, r *http.Request) {
+		der, _ := EncodePKCS7CertsOnly([]*x509.Certificate{intCA.Cert})
+		w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(der)))
+	})
+	handleEnroll := func(w http.ResponseWriter, r *http.Request, isReenroll bool) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			http.Error(w, "missing client cert", http.StatusUnauthorized)
+			return
+		}
+		peer := r.TLS.PeerCertificates[0]
+		if !isReenroll {
+			if peer.Equal(birthCert) {
+				sawBirthMTLS.Store(true)
+			}
+			if enrollPolls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+		} else {
+			if !peer.Equal(birthCert) && strings.EqualFold(peer.Subject.CommonName, serial) {
+				sawOpMTLS.Store(true)
+			}
+		}
+
+		if r.Header.Get("Content-Type") != "application/pkcs10" {
+			http.Error(w, "bad content-type", http.StatusUnsupportedMediaType)
+			return
+		}
+		var bodyBuf bytes.Buffer
+		_, _ = bodyBuf.ReadFrom(r.Body)
+		csrDER, err := DecodeBase64Body(bodyBuf.Bytes())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		csr, err := x509.ParseCertificateRequest(csrDER)
+		if err != nil || csr.CheckSignature() != nil {
+			http.Error(w, "invalid CSR", http.StatusBadRequest)
+			return
+		}
+
+		// Confirm separate operational keypair (must differ from birthKey).
+		if pubEC, ok := csr.PublicKey.(*ecdsa.PublicKey); !ok || pubEC.Equal(&birthKey.PublicKey) {
+			http.Error(w, "expected separate operational key", http.StatusBadRequest)
+			return
+		}
+
+		seq := issuedSerials.Add(1)
+		opTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1000 + int64(seq)),
+			Subject:      pkix.Name{CommonName: csr.Subject.CommonName, Organization: []string{"OpenLAN"}},
+			NotBefore:    now.Add(-time.Hour),
+			NotAfter:     now.AddDate(2, 0, 0),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		opDER, err := x509.CreateCertificate(rand.Reader, opTmpl, intCA.Cert, csr.PublicKey, intCA.Key)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		opCert, _ := x509.ParseCertificate(opDER)
+		p7, _ := EncodePKCS7CertsOnly([]*x509.Certificate{opCert})
+
+		// Omit Content-Transfer-Encoding header per RFC 8951.
+		w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(p7)))
+	}
+	mux.HandleFunc("/.well-known/est/simpleenroll", func(w http.ResponseWriter, r *http.Request) {
+		handleEnroll(w, r, false)
+	})
+	mux.HandleFunc("/.well-known/est/simplereenroll", func(w http.ResponseWriter, r *http.Request) {
+		handleEnroll(w, r, true)
+	})
+
+	clientCAPool := x509.NewCertPool()
+	clientCAPool.AddCert(rootCA.Cert)
+	clientCAPool.AddCert(intCA.Cert)
+
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs:  clientCAPool,
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	_ = os.WriteFile(cfgPath, []byte(`{"est_url":"`+srv.URL+`/.well-known/est","environment":"production"}`), 0o444)
+
+	serverPool := x509.NewCertPool()
+	serverPool.AddCert(srv.Certificate())
+
+	opts := ESTClientOptions{
+		HostConfigPath:  cfgPath,
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  deviceDir,
+		HostEnvironment: EnvProduction,
+		SkipEgressCheck: true,
+		ExtraRootCAs:    serverPool,
+		Sleep:           func(context.Context, time.Duration) error { return nil },
+	}
+
+	res, err := EnrollOperational(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("EnrollOperational failed: %v", err)
+	}
+	if !sawBirthMTLS.Load() {
+		t.Fatal("expected /simpleenroll to authenticate with birth.crt")
+	}
+	if res.Mode != "enroll" || res.Serial != serial {
+		t.Fatalf("unexpected enroll result: %+v", res)
+	}
+
+	// Verify files and symlinks in /etc/olg/device-certs/.
+	keyInfo, err := os.Stat(filepath.Join(deviceDir, "key.pem"))
+	if err != nil || keyInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected key.pem 0600, got err=%v mode=%v", err, keyInfo)
+	}
+	for _, link := range []string{"cert.pem", "ca.pem"} {
+		if target, err := os.Readlink(filepath.Join(deviceDir, link)); err != nil || target == "" {
+			t.Fatalf("expected symlink %s, got target=%q err=%v", link, target, err)
+		}
+	}
+
+	// Now test /simplereenroll authenticating with operational.pem + key.pem.
+	res2, err := ReenrollOperational(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("ReenrollOperational failed: %v", err)
+	}
+	if !sawOpMTLS.Load() {
+		t.Fatal("expected /simplereenroll to authenticate with operational.pem")
+	}
+	if res2.Mode != "reenroll" || res2.Serial != serial {
+		t.Fatalf("unexpected reenroll result: %+v", res2)
+	}
+}
+
+func TestEnrollRejectsUntrustedOperationalCert(t *testing.T) {
+	now := time.Now().UTC()
+	rootCA := newTestCA(t, "Trusted Birth Root CA", true, nil, now)
+	rogueCA := newTestCA(t, "Untrusted Rogue Root CA", true, nil, now)
+
+	serial := "089798eeb450"
+	birthKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	_, _, birthPEM := newTestLeaf(t, leafSpec{
+		CN:        serial,
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.AddDate(15, 0, 0),
+		KeyUsage:  x509.KeyUsageDigitalSignature,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		SigAlg:    x509.ECDSAWithSHA256,
+		SignerKey: birthKey,
+		Parent:    rootCA,
+	})
+
+	rootDir := t.TempDir()
+	factoryDir := filepath.Join(rootDir, "factory")
+	deviceDir := filepath.Join(rootDir, "device-certs")
+	cfgPath := filepath.Join(rootDir, "config.json")
+	_ = os.MkdirAll(factoryDir, 0o755)
+
+	birthKeyDER, _ := x509.MarshalPKCS8PrivateKey(birthKey)
+	_ = os.WriteFile(filepath.Join(factoryDir, "birth.ca"), rootCA.PEM, 0o444)
+	_ = os.WriteFile(filepath.Join(factoryDir, "birth.crt"), birthPEM, 0o444)
+	_ = os.WriteFile(filepath.Join(factoryDir, "birth.key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: birthKeyDER}), 0o400)
+	_ = os.WriteFile(filepath.Join(factoryDir, "serial.txt"), []byte(serial), 0o444)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/est/cacerts", func(w http.ResponseWriter, r *http.Request) {
+		p7, _ := EncodePKCS7CertsOnly([]*x509.Certificate{rogueCA.Cert})
+		w.Header().Set("Content-Type", "application/pkcs7-mime")
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(p7)))
+	})
+	mux.HandleFunc("/.well-known/est/simpleenroll", func(w http.ResponseWriter, r *http.Request) {
+		var bodyBuf bytes.Buffer
+		_, _ = bodyBuf.ReadFrom(r.Body)
+		csrDER, _ := DecodeBase64Body(bodyBuf.Bytes())
+		csr, _ := x509.ParseCertificateRequest(csrDER)
+
+		// Sign operational cert with rogueCA (must NOT be trusted by /cacerts promotion).
+		opTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(999),
+			Subject:      pkix.Name{CommonName: serial, Organization: []string{"OpenLAN"}},
+			NotBefore:    now.Add(-time.Hour),
+			NotAfter:     now.AddDate(2, 0, 0),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		opDER, _ := x509.CreateCertificate(rand.Reader, opTmpl, rogueCA.Cert, csr.PublicKey, rogueCA.Key)
+		opCert, _ := x509.ParseCertificate(opDER)
+		p7, _ := EncodePKCS7CertsOnly([]*x509.Certificate{opCert})
+		w.Header().Set("Content-Type", "application/pkcs7-mime")
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(p7)))
+	})
+
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+	_ = os.WriteFile(cfgPath, []byte(`{"est_url":"`+srv.URL+`/.well-known/est","environment":"production"}`), 0o444)
+
+	serverPool := x509.NewCertPool()
+	serverPool.AddCert(srv.Certificate())
+
+	_, err := EnrollOperational(context.Background(), ESTClientOptions{
+		HostConfigPath:  cfgPath,
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  deviceDir,
+		HostEnvironment: EnvProduction,
+		SkipEgressCheck: true,
+		ExtraRootCAs:    serverPool,
+	})
+	if err == nil {
+		t.Fatal("expected enrollment signed by untrusted CA to be rejected")
+	}
+	if _, statErr := os.Stat(filepath.Join(deviceDir, "operational.pem")); !os.IsNotExist(statErr) {
+		t.Fatal("operational.pem must not be written when validation fails")
+	}
+}

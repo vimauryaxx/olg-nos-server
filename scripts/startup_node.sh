@@ -1040,7 +1040,14 @@ if ! "$KV_INIT_BIN" \
 fi
 log_info "VyOS declarative state seeded into NATS KV [OK]."
 
-pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "$PKI2_VERIFIED"
+if [ "$PKI2_VERIFIED" = "true" ] && pki2_has_operational_certs "$DEVICE_CERTS_DIR"; then
+  pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "true"
+else
+  if [ "$PKI2_VERIFIED" = "true" ]; then
+    log_info "Operational certificates absent in $DEVICE_CERTS_DIR; deferring ucentral-client start until post-VyOS EST enrollment."
+  fi
+  pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "false"
+fi
 
 # ------------------------------------------------------------------------------
 # Phase 8: Idempotent VFIO PCI Driver Binding for WAN Controller
@@ -1382,6 +1389,16 @@ if [ "$CONNECTED" = "true" ]; then
 else
   log_error "VyOS management gateway (192.168.254.1) failed to become reachable within ${MAX_WAIT_SECS}s. Aborting with failure."
   exit 1
+fi
+
+# Phase 4 EST Enrollment: when factory identity is verified and operational certs are missing,
+# enroll against EST via VyOS WAN before starting ucentral-client.
+if [ "$PKI2_VERIFIED" = "true" ] && ! pki2_has_operational_certs "$DEVICE_CERTS_DIR"; then
+  if pki2_enroll_operational "$PKI2_BIN" "$PKI2_CONFIG_FILE" "$PKI2_FACTORY_DIR" "$DEVICE_CERTS_DIR"; then
+    pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "true"
+  else
+    log_error "EST enrollment failed; keeping ucentral-client stopped while VyOS local routing remains operational."
+  fi
 fi
 
 log_info "================================================================="

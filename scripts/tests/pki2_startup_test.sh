@@ -413,4 +413,29 @@ if grep -q 'CLOUD_ISOLATION_FAILED' "$REPO_ROOT/scripts/startup_node.sh" || grep
   exit 1
 fi
 
+# 11. Phase 4 operational cert presence & EST enrollment hook
+OP_DIR="$TMP_DIR/device_certs"
+mkdir -p "$OP_DIR"
+if pki2_has_operational_certs "$OP_DIR"; then
+  echo "FAIL: empty device-certs dir must not report operational certs present" >&2
+  exit 1
+fi
+printf 'cert' > "$OP_DIR/operational.pem"
+printf 'key' > "$OP_DIR/key.pem"
+printf 'ca' > "$OP_DIR/operational.ca"
+if ! pki2_has_operational_certs "$OP_DIR"; then
+  echo "FAIL: populated device-certs dir must report operational certs present" >&2
+  exit 1
+fi
+
+if ! pki2_enroll_operational "$TMP_DIR/pki2_ok" "$TMP_DIR/pki2.json" "$FACTORY_MNT" "$OP_DIR" >/dev/null 2>&1; then
+  echo "FAIL: pki2_enroll_operational should succeed when pki2_client succeeds" >&2
+  exit 1
+fi
+grep -q -- "--mode enroll" "$TMP_DIR/pki2_args.log"
+if pki2_enroll_operational "$TMP_DIR/pki2_fail" "$TMP_DIR/pki2.json" "$FACTORY_MNT" "$OP_DIR" >/dev/null 2>&1; then
+  echo "FAIL: pki2_enroll_operational should return non-zero on pki2_client failure" >&2
+  exit 1
+fi
+
 echo "PASS: pki2_startup_test.sh"

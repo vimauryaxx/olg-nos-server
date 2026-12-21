@@ -2,13 +2,15 @@ package pki2
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -129,7 +131,7 @@ func LoadPKI2Config(path string) (*PKI2Config, error) {
 	return cfg, nil
 }
 
-func loadOperationalTrust(factoryDir, operationalCAPath string, env Environment) (*TrustBundle, error) {
+func loadPinnedOperationalTrust(operationalCAPath string, env Environment) (*TrustBundle, error) {
 	if p := strings.TrimSpace(operationalCAPath); p != "" {
 		trust, err := LoadCABundle(p, env)
 		if err != nil {
@@ -146,10 +148,38 @@ func loadOperationalTrust(factoryDir, operationalCAPath string, env Environment)
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("stat operational CA bundle %q: %w", DefaultOperationalRootsPath, err)
 	}
-	birthCAPath := filepath.Join(factoryDir, "birth.ca")
-	trust, err := LoadCABundle(birthCAPath, env)
-	if err != nil {
-		return nil, fmt.Errorf("load factory birth.ca: %w", err)
+	return nil, nil
+}
+
+func buildTrustBundleFromCerts(env Environment, groups ...[]*x509.Certificate) (*TrustBundle, error) {
+	if env != "" {
+		parsedEnv, err := ParseEnvironment(string(env))
+		if err != nil {
+			return nil, err
+		}
+		env = parsedEnv
 	}
-	return trust, nil
+	pool := x509.NewCertPool()
+	var certs []*x509.Certificate
+	var fps []string
+	for _, group := range groups {
+		for _, c := range group {
+			if c == nil || !isTrustedCACert(c) {
+				continue
+			}
+			pool.AddCert(c)
+			certs = append(certs, c)
+			sum := sha256.Sum256(c.Raw)
+			fps = append(fps, hex.EncodeToString(sum[:]))
+		}
+	}
+	if len(certs) == 0 {
+		return nil, errors.New("no valid CA certificates available for operational trust")
+	}
+	return &TrustBundle{
+		Environment:  env,
+		Certificates: certs,
+		Pool:         pool,
+		Fingerprints: fps,
+	}, nil
 }

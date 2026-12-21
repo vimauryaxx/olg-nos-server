@@ -131,7 +131,8 @@ func isTrustedCACert(cert *x509.Certificate) bool {
 		!cert.BasicConstraintsValid &&
 		len(cert.Extensions) == 0 &&
 		len(cert.RawIssuer) > 0 &&
-		bytes.Equal(cert.RawIssuer, cert.RawSubject)
+		bytes.Equal(cert.RawIssuer, cert.RawSubject) &&
+		cert.CheckSignatureFrom(cert) == nil
 }
 
 // VerifyTrustIsolation verifies that leaf chains to expectedTrust and does NOT chain to isolatedTrust.

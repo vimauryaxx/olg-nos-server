@@ -2,7 +2,15 @@ package pki2
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/pem"
+	"math/big"
 	"testing"
 	"time"
 )
@@ -90,16 +98,23 @@ func TestLoadAndParseCABundle(t *testing.T) {
 		t.Fatal("expected error when non-CA leaf certificate is placed in CA bundle")
 	}
 
-	v1SelfSignedRoot := &x509.Certificate{
-		Version:      1,
-		RawSubject:   []byte("cn=root"),
-		RawIssuer:    []byte("cn=root"),
-		IsCA:         false,
-		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.Add(time.Hour),
+	v1PEM := newTestV1SelfSignedRootPEM(t, "Legacy V1 Root CA", now)
+	v1Bundle, parseErr := ParseCABundlePEM(v1PEM, EnvProduction)
+	if parseErr != nil {
+		t.Fatalf("expected self-signed X.509 v1 root CA without extensions to be accepted: %v", parseErr)
 	}
-	if !isTrustedCACert(v1SelfSignedRoot) {
-		t.Fatal("expected self-signed X.509 v1 root CA without extensions to be accepted")
+	if len(v1Bundle.Certificates) != 1 || v1Bundle.Certificates[0].Version != 1 {
+		t.Fatalf("expected Version=1 cert in bundle, got %+v", v1Bundle.Certificates)
+	}
+
+	v1SelfIssuedBadSig := &x509.Certificate{
+		Version:    1,
+		RawSubject: []byte("cn=root"),
+		RawIssuer:  []byte("cn=root"),
+		IsCA:       false,
+	}
+	if isTrustedCACert(v1SelfIssuedBadSig) {
+		t.Fatal("expected self-issued X.509 v1 cert without valid self-signature to be rejected")
 	}
 	v1NonSelfSigned := &x509.Certificate{
 		Version:    1,
@@ -166,4 +181,70 @@ func TestVerifyTrustIsolation(t *testing.T) {
 	if err := VerifyTrustIsolation(qaLeaf, nil, mixedBundle, qaBundle, now); err == nil {
 		t.Fatal("expected isolation violation when leaf chains to disallowed trust bundle")
 	}
+}
+
+func newTestV1SelfSignedRootPEM(t *testing.T, cn string, now time.Time) []byte {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	spkiDER, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal SPKI: %v", err)
+	}
+	nameDER, err := asn1.Marshal(pkix.Name{CommonName: cn}.ToRDNSequence())
+	if err != nil {
+		t.Fatalf("marshal DN: %v", err)
+	}
+	algID := pkix.AlgorithmIdentifier{
+		Algorithm:  asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 11}, // sha256WithRSAEncryption
+		Parameters: asn1.NullRawValue,
+	}
+	tbs := struct {
+		SerialNumber *big.Int
+		Signature    pkix.AlgorithmIdentifier
+		Issuer       asn1.RawValue
+		Validity     struct {
+			NotBefore time.Time
+			NotAfter  time.Time
+		}
+		Subject asn1.RawValue
+		SPKI    asn1.RawValue
+	}{
+		SerialNumber: big.NewInt(1),
+		Signature:    algID,
+		Issuer:       asn1.RawValue{FullBytes: nameDER},
+		Validity: struct {
+			NotBefore time.Time
+			NotAfter  time.Time
+		}{
+			NotBefore: now.Add(-time.Hour).UTC(),
+			NotAfter:  now.Add(24 * time.Hour).UTC(),
+		},
+		Subject: asn1.RawValue{FullBytes: nameDER},
+		SPKI:    asn1.RawValue{FullBytes: spkiDER},
+	}
+	tbsDER, err := asn1.Marshal(tbs)
+	if err != nil {
+		t.Fatalf("marshal v1 TBS: %v", err)
+	}
+	sum := sha256.Sum256(tbsDER)
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+	if err != nil {
+		t.Fatalf("sign v1 TBS: %v", err)
+	}
+	certDER, err := asn1.Marshal(struct {
+		TBS       asn1.RawValue
+		Algorithm pkix.AlgorithmIdentifier
+		Signature asn1.BitString
+	}{
+		TBS:       asn1.RawValue{FullBytes: tbsDER},
+		Algorithm: algID,
+		Signature: asn1.BitString{Bytes: sig, BitLength: len(sig) * 8},
+	})
+	if err != nil {
+		t.Fatalf("marshal v1 cert: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
 }

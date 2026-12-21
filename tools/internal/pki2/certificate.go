@@ -218,9 +218,16 @@ func VerifyOperationalCredentials(opts OperationalVerificationOptions) (*Operati
 		now = time.Now().UTC()
 	}
 
-	opTrust, err := loadOperationalTrust(factoryDir, opts.OperationalCAPath, env)
+	pinnedOpTrust, err := loadPinnedOperationalTrust(opts.OperationalCAPath, env)
 	if err != nil {
 		return nil, fmt.Errorf("pki2: %w", err)
+	}
+	var birthCA *TrustBundle
+	if pinnedOpTrust == nil {
+		birthCA, err = LoadCABundle(filepath.Join(factoryDir, "birth.ca"), env)
+		if err != nil {
+			return nil, fmt.Errorf("pki2: load factory birth.ca: %w", err)
+		}
 	}
 	serialBytes, err := os.ReadFile(filepath.Join(factoryDir, "serial.txt"))
 	if err != nil {
@@ -246,6 +253,14 @@ func VerifyOperationalCredentials(opts OperationalVerificationOptions) (*Operati
 	opCABundle, err := LoadCABundle(opCAPath, env)
 	if err != nil {
 		return nil, fmt.Errorf("pki2: load operational.ca: %w", err)
+	}
+
+	opTrust := pinnedOpTrust
+	if opTrust == nil {
+		opTrust, err = buildTrustBundleFromCerts(env, opCABundle.Certificates, birthCA.Certificates)
+		if err != nil {
+			return nil, fmt.Errorf("pki2: build operational trust: %w", err)
+		}
 	}
 
 	intermediates := make([]*x509.Certificate, 0, len(opIntermediates)+len(opCABundle.Certificates))

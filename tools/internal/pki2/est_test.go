@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -395,17 +396,160 @@ func TestEnrollRejectsUntrustedOperationalCert(t *testing.T) {
 	serverPool.AddCert(srv.Certificate())
 
 	_, err := EnrollOperational(context.Background(), ESTClientOptions{
-		HostConfigPath:  cfgPath,
-		FactoryDir:      factoryDir,
-		DeviceCertsDir:  deviceDir,
-		HostEnvironment: EnvProduction,
-		SkipEgressCheck: true,
-		ExtraRootCAs:    serverPool,
+		HostConfigPath:    cfgPath,
+		FactoryDir:        factoryDir,
+		DeviceCertsDir:    deviceDir,
+		OperationalCAPath: filepath.Join(factoryDir, "birth.ca"),
+		HostEnvironment:   EnvProduction,
+		SkipEgressCheck:   true,
+		ExtraRootCAs:      serverPool,
 	})
 	if err == nil {
 		t.Fatal("expected enrollment signed by untrusted CA to be rejected")
 	}
 	if _, statErr := os.Stat(filepath.Join(deviceDir, "operational.pem")); !os.IsNotExist(statErr) {
 		t.Fatal("operational.pem must not be written when validation fails")
+	}
+}
+
+func TestReenrollRejectsInvalidExistingOperationalCertBeforeEST(t *testing.T) {
+	now := time.Now().UTC()
+	rootCA := newTestCA(t, "OpenLAN Root CA", false, nil, now)
+	intCA := newTestCA(t, "OpenLAN Issuing CA", false, rootCA, now)
+
+	const factorySerial = "089798eeb450"
+	const wrongSerial = "001122334455"
+
+	rootDir := t.TempDir()
+	factoryDir := filepath.Join(rootDir, "factory")
+	deviceDir := filepath.Join(rootDir, "device-certs")
+	cfgPath := filepath.Join(rootDir, "config.json")
+	_ = os.MkdirAll(factoryDir, 0o755)
+	_ = os.MkdirAll(deviceDir, 0o755)
+
+	_ = os.WriteFile(filepath.Join(factoryDir, "birth.ca"), rootCA.PEM, 0o444)
+	_ = os.WriteFile(filepath.Join(factoryDir, "serial.txt"), []byte(factorySerial+"\n"), 0o444)
+
+	// Valid keypair & production chain, but CN/serial belongs to a different appliance.
+	wrongKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	_, _, wrongCertPEM := newTestLeaf(t, leafSpec{
+		CN:           wrongSerial,
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.AddDate(2, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		SignerKey:    wrongKey,
+		Parent:       intCA,
+	})
+	wrongKeyDER, _ := x509.MarshalPKCS8PrivateKey(wrongKey)
+	wrongKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: wrongKeyDER})
+
+	_ = os.WriteFile(filepath.Join(deviceDir, "operational.pem"), wrongCertPEM, 0o644)
+	_ = os.WriteFile(filepath.Join(deviceDir, "operational.ca"), intCA.PEM, 0o644)
+	_ = os.WriteFile(filepath.Join(deviceDir, "key.pem"), wrongKeyPEM, 0o600)
+
+	var estCalled atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		estCalled.Store(true)
+		http.Error(w, "should not be reached", http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	_ = os.WriteFile(cfgPath, []byte(`{"est_url":"`+srv.URL+`/.well-known/est","environment":"production"}`), 0o444)
+	serverPool := x509.NewCertPool()
+	serverPool.AddCert(srv.Certificate())
+
+	_, err := ReenrollOperational(context.Background(), ESTClientOptions{
+		HostConfigPath:  cfgPath,
+		FactoryDir:      factoryDir,
+		DeviceCertsDir:  deviceDir,
+		HostEnvironment: EnvProduction,
+		SkipEgressCheck: true,
+		ExtraRootCAs:    serverPool,
+		Now:             func() time.Time { return now },
+	})
+	if err == nil {
+		t.Fatal("expected ReenrollOperational to reject operational cert with mismatched serial")
+	}
+	if !strings.Contains(err.Error(), "active operational credentials failed validation") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if estCalled.Load() {
+		t.Fatal("EST server must not be contacted when existing operational credentials fail local validation")
+	}
+}
+
+func TestESTServerTLSRequiresBirthCAEvenWhenOperationalRootPinned(t *testing.T) {
+	now := time.Now().UTC()
+	birthRoot := newTestCA(t, "Birth Root CA", true, nil, now)
+	opRoot := newTestCA(t, "Operational Root CA", false, nil, now)
+
+	const serial = "089798eeb450"
+	birthKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	_, _, birthPEM := newTestLeaf(t, leafSpec{
+		CN:        serial,
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.AddDate(15, 0, 0),
+		KeyUsage:  x509.KeyUsageDigitalSignature,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		SigAlg:    x509.ECDSAWithSHA256,
+		SignerKey: birthKey,
+		Parent:    birthRoot,
+	})
+
+	rootDir := t.TempDir()
+	factoryDir := filepath.Join(rootDir, "factory")
+	deviceDir := filepath.Join(rootDir, "device-certs")
+	cfgPath := filepath.Join(rootDir, "config.json")
+	opRootPath := filepath.Join(rootDir, "operational_roots.ca")
+	_ = os.MkdirAll(factoryDir, 0o755)
+	_ = os.WriteFile(opRootPath, opRoot.PEM, 0o444)
+
+	birthKeyDER, _ := x509.MarshalPKCS8PrivateKey(birthKey)
+	_ = os.WriteFile(filepath.Join(factoryDir, "birth.ca"), birthRoot.PEM, 0o444)
+	_ = os.WriteFile(filepath.Join(factoryDir, "birth.crt"), birthPEM, 0o444)
+	_ = os.WriteFile(filepath.Join(factoryDir, "birth.key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: birthKeyDER}), 0o400)
+	_ = os.WriteFile(filepath.Join(factoryDir, "serial.txt"), []byte(serial), 0o444)
+
+	// Start an HTTPS EST server whose TLS cert chains to opRoot (NOT birth.ca).
+	srvKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(500),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.AddDate(1, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, opRoot.Cert, &srvKey.PublicKey, opRoot.Key)
+	if err != nil {
+		t.Fatalf("create server cert: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "should fail TLS before reaching handler", http.StatusForbidden)
+	}))
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{srvDER},
+			PrivateKey:  srvKey,
+		}},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	_ = os.WriteFile(cfgPath, []byte(`{"est_url":"`+srv.URL+`/.well-known/est","environment":"production"}`), 0o444)
+
+	_, err = EnrollOperational(context.Background(), ESTClientOptions{
+		HostConfigPath:    cfgPath,
+		FactoryDir:        factoryDir,
+		DeviceCertsDir:    deviceDir,
+		OperationalCAPath: opRootPath,
+		HostEnvironment:   EnvProduction,
+		SkipEgressCheck:   true,
+	})
+	if err == nil {
+		t.Fatal("expected EST TLS handshake to reject server cert signed only by operational_roots.ca (not birth.ca)")
 	}
 }

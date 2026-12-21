@@ -266,7 +266,7 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 	if err != nil {
 		return nil, fmt.Errorf("est: load factory birth.ca: %w", err)
 	}
-	opTrust, err := loadOperationalTrust(opts.FactoryDir, opts.OperationalCAPath, opts.HostEnvironment)
+	pinnedOpTrust, err := loadPinnedOperationalTrust(opts.OperationalCAPath, opts.HostEnvironment)
 	if err != nil {
 		return nil, fmt.Errorf("est: %w", err)
 	}
@@ -279,16 +279,26 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 		return nil, fmt.Errorf("est: invalid factory serial: %w", err)
 	}
 
+	if isReenroll {
+		if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+			FactoryDir:        opts.FactoryDir,
+			DeviceCertsDir:    opts.DeviceCertsDir,
+			OperationalCAPath: opts.OperationalCAPath,
+			HostEnvironment:   opts.HostEnvironment,
+			Now:               opts.Now(),
+		}); err != nil {
+			return nil, fmt.Errorf("est: active operational credentials failed validation: %w", err)
+		}
+	}
+
 	tlsCert, err := loadClientTLSCert(opts, isReenroll)
 	if err != nil {
 		return nil, err
 	}
 
+	// EST server TLS trust uses birth.ca exclusively (not operational_roots.ca).
 	serverRoots := x509.NewCertPool()
 	for _, c := range birthCA.Certificates {
-		serverRoots.AddCert(c)
-	}
-	for _, c := range opTrust.Certificates {
 		serverRoots.AddCert(c)
 	}
 	if opts.ExtraRootCAs != nil {
@@ -344,6 +354,14 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 	leaf, intermediates := splitLeafAndIntermediates(issuedCerts, serial, caIntermediates)
 	if leaf == nil {
 		return nil, errors.New("est: enrollment response did not contain a leaf end-entity certificate")
+	}
+
+	opTrust := pinnedOpTrust
+	if opTrust == nil {
+		opTrust, err = buildTrustBundleFromCerts(opts.HostEnvironment, caIntermediates, birthCA.Certificates)
+		if err != nil {
+			return nil, fmt.Errorf("est: build operational trust from /cacerts: %w", err)
+		}
 	}
 
 	// 4. Validate operational credentials via Phase 1 cryptographic API before writing to disk.

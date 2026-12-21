@@ -269,7 +269,8 @@ func TestVerifyOperationalCredentials(t *testing.T) {
 		t.Fatal("expected serial mismatch to fail validation")
 	}
 
-	// Rogue CA chain (self-consistent operational.pem + operational.ca not chaining to birth.ca) must be rejected.
+	// Rogue CA chain (self-consistent operational.pem + operational.ca not chaining to birth.ca)
+	// must be rejected when OperationalCAPath pins the trusted root.
 	_, rogueKeyPEM, rogueCertPEM := newTestLeaf(t, leafSpec{
 		CN:           serial,
 		Organization: []string{"OpenLAN"},
@@ -282,12 +283,13 @@ func TestVerifyOperationalCredentials(t *testing.T) {
 	rogueDir := filepath.Join(t.TempDir(), "rogue-ca")
 	writeOpFiles(t, rogueDir, rogueCertPEM, rogueKeyPEM, nil, rogueRoot.PEM)
 	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
-		FactoryDir:      factoryDir,
-		DeviceCertsDir:  rogueDir,
-		HostEnvironment: EnvProduction,
-		Now:             now,
+		FactoryDir:        factoryDir,
+		DeviceCertsDir:    rogueDir,
+		OperationalCAPath: filepath.Join(factoryDir, "birth.ca"),
+		HostEnvironment:   EnvProduction,
+		Now:               now,
 	}); err == nil {
-		t.Fatal("expected rogue CA operational credentials to fail validation")
+		t.Fatal("expected rogue CA operational credentials to fail validation against pinned root")
 	}
 
 	// Missing clientAuth EKU must be rejected.

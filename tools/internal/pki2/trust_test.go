@@ -89,6 +89,36 @@ func TestLoadAndParseCABundle(t *testing.T) {
 	if _, err := ParseCABundlePEM(leafPEM, EnvProduction); err == nil {
 		t.Fatal("expected error when non-CA leaf certificate is placed in CA bundle")
 	}
+
+	v1SelfSignedRoot := &x509.Certificate{
+		Version:      1,
+		RawSubject:   []byte("cn=root"),
+		RawIssuer:    []byte("cn=root"),
+		IsCA:         false,
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+	}
+	if !isTrustedCACert(v1SelfSignedRoot) {
+		t.Fatal("expected self-signed X.509 v1 root CA without extensions to be accepted")
+	}
+	v1NonSelfSigned := &x509.Certificate{
+		Version:    1,
+		RawSubject: []byte("cn=leaf"),
+		RawIssuer:  []byte("cn=root"),
+		IsCA:       false,
+	}
+	if isTrustedCACert(v1NonSelfSigned) {
+		t.Fatal("expected non-self-signed X.509 v1 cert to be rejected as CA")
+	}
+	v3NonCA := &x509.Certificate{
+		Version:    3,
+		RawSubject: []byte("cn=leaf"),
+		RawIssuer:  []byte("cn=leaf"),
+		IsCA:       false,
+	}
+	if isTrustedCACert(v3NonCA) {
+		t.Fatal("expected X.509 v3 cert with IsCA=false to be rejected even if self-signed")
+	}
 }
 
 func TestVerifyTrustIsolation(t *testing.T) {

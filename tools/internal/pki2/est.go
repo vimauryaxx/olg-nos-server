@@ -32,11 +32,12 @@ const (
 
 // ESTClientOptions configures Phase 4 WAN egress verification and RFC 7030/8951 enrollment.
 type ESTClientOptions struct {
-	ESTURL          string
-	HostConfigPath  string
-	FactoryDir      string
-	DeviceCertsDir  string
-	HostEnvironment Environment
+	ESTURL            string
+	HostConfigPath    string
+	FactoryDir        string
+	DeviceCertsDir    string
+	OperationalCAPath string
+	HostEnvironment   Environment
 	ExpectedGateway string
 	SkipEgressCheck bool
 	EgressTimeout   time.Duration
@@ -265,6 +266,10 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 	if err != nil {
 		return nil, fmt.Errorf("est: load factory birth.ca: %w", err)
 	}
+	opTrust, err := loadOperationalTrust(opts.FactoryDir, opts.OperationalCAPath, opts.HostEnvironment)
+	if err != nil {
+		return nil, fmt.Errorf("est: %w", err)
+	}
 	serialBytes, err := os.ReadFile(filepath.Join(opts.FactoryDir, "serial.txt"))
 	if err != nil {
 		return nil, fmt.Errorf("est: read factory serial.txt: %w", err)
@@ -281,6 +286,9 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 
 	serverRoots := x509.NewCertPool()
 	for _, c := range birthCA.Certificates {
+		serverRoots.AddCert(c)
+	}
+	for _, c := range opTrust.Certificates {
 		serverRoots.AddCert(c)
 	}
 	if opts.ExtraRootCAs != nil {
@@ -344,7 +352,7 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 			Profile:        ProfileOperational,
 			Leaf:           leaf,
 			Intermediates:  intermediates,
-			Trust:          birthCA,
+			Trust:          opTrust,
 			ExpectedSerial: serial,
 			Now:            opts.Now(),
 		},

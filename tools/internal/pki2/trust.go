@@ -1,6 +1,7 @@
 package pki2
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -96,7 +97,7 @@ func ParseCABundlePEM(pemData []byte, env Environment) (*TrustBundle, error) {
 		if err != nil {
 			return nil, fmt.Errorf("pki2: parse CA certificate: %w", err)
 		}
-		if !cert.IsCA {
+		if !isTrustedCACert(cert) {
 			return nil, fmt.Errorf("pki2: certificate %q in CA bundle is not a CA (IsCA=false)", cert.Subject.CommonName)
 		}
 		pool.AddCert(cert)
@@ -115,6 +116,22 @@ func ParseCABundlePEM(pemData []byte, env Environment) (*TrustBundle, error) {
 		Pool:         pool,
 		Fingerprints: fps,
 	}, nil
+}
+
+func isTrustedCACert(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	if cert.IsCA {
+		return true
+	}
+	// Legacy X.509 v1 root CAs have no BasicConstraints extension; Go's x509.Verify
+	// accepts them as trust anchors when explicitly placed in Roots.
+	return cert.Version == 1 &&
+		!cert.BasicConstraintsValid &&
+		len(cert.Extensions) == 0 &&
+		len(cert.RawIssuer) > 0 &&
+		bytes.Equal(cert.RawIssuer, cert.RawSubject)
 }
 
 // VerifyTrustIsolation verifies that leaf chains to expectedTrust and does NOT chain to isolatedTrust.

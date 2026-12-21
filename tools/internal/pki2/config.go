@@ -8,11 +8,16 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
 // DefaultRuntimeConfigPath is the immutable PKI 2.0 runtime configuration installed in RootFS.
 const DefaultRuntimeConfigPath = "/usr/share/olg/pki2/config.json"
+
+// DefaultOperationalRootsPath is the optional pinned operational root CA bundle installed in RootFS.
+// When present, operational certificates must chain to this bundle rather than birth.ca.
+const DefaultOperationalRootsPath = "/usr/share/olg/pki2/operational_roots.ca"
 
 // PKI2Config represents the immutable PKI 2.0 operational configuration.
 // Legacy/disabled runtime modes are not supported; PKI 2.0 is always enforced.
@@ -122,4 +127,29 @@ func LoadPKI2Config(path string) (*PKI2Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func loadOperationalTrust(factoryDir, operationalCAPath string, env Environment) (*TrustBundle, error) {
+	if p := strings.TrimSpace(operationalCAPath); p != "" {
+		trust, err := LoadCABundle(p, env)
+		if err != nil {
+			return nil, fmt.Errorf("load operational CA bundle %q: %w", p, err)
+		}
+		return trust, nil
+	}
+	if _, err := os.Stat(DefaultOperationalRootsPath); err == nil {
+		trust, err := LoadCABundle(DefaultOperationalRootsPath, env)
+		if err != nil {
+			return nil, fmt.Errorf("load operational CA bundle %q: %w", DefaultOperationalRootsPath, err)
+		}
+		return trust, nil
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("stat operational CA bundle %q: %w", DefaultOperationalRootsPath, err)
+	}
+	birthCAPath := filepath.Join(factoryDir, "birth.ca")
+	trust, err := LoadCABundle(birthCAPath, env)
+	if err != nil {
+		return nil, fmt.Errorf("load factory birth.ca: %w", err)
+	}
+	return trust, nil
 }

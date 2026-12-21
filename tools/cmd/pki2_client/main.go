@@ -26,6 +26,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	mode := fs.String("mode", "", "Operation mode (supported: verify-factory, verify-operational, validate-config, enroll, reenroll)")
 	factoryDir := fs.String("factory-dir", pki2.DefaultFactoryDir, "Factory credentials directory")
 	deviceCertsDir := fs.String("device-certs-dir", pki2.DefaultDeviceCertsDir, "Operational device certificates directory")
+	operationalCA := fs.String("operational-ca", "", "Optional pinned operational root CA bundle PEM path (defaults to /usr/share/olg/pki2/operational_roots.ca if present, else birth.ca)")
 	mfgPubKey := fs.String("manufacturing-pubkey", pki2.DefaultManufacturingPubKey, "Trusted manufacturing public key PEM path")
 	bootRecord := fs.String("boot-record", pki2.DefaultBootVerificationRecord, "Same-boot VFIO verification record path")
 	ifaceMap := fs.String("interface-map", pki2.DefaultInterfaceMapPath, "Runtime interface_map.json path")
@@ -46,9 +47,9 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	case "validate-config":
 		return runValidateConfig(*hostCfgPath, *mfgPubKey, *validateMfgPub, *output, stdout, stderr)
 	case "verify-operational":
-		return runVerifyOperational(*factoryDir, *deviceCertsDir, *hostCfgPath, *envFlag, *output, stdout, stderr)
+		return runVerifyOperational(*factoryDir, *deviceCertsDir, *operationalCA, *hostCfgPath, *envFlag, *output, stdout, stderr)
 	case "enroll", "reenroll":
-		return runESTMode(strings.TrimSpace(*mode) == "reenroll", *estURL, *hostCfgPath, *factoryDir, *deviceCertsDir, *envFlag, *skipEgress, *output, stdout, stderr)
+		return runESTMode(strings.TrimSpace(*mode) == "reenroll", *estURL, *hostCfgPath, *factoryDir, *deviceCertsDir, *operationalCA, *envFlag, *skipEgress, *output, stdout, stderr)
 	case "verify-factory":
 	case "":
 		fmt.Fprintln(stderr, "pki2_client: --mode is required (supported: verify-factory, verify-operational, validate-config, enroll, reenroll)")
@@ -113,7 +114,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 
 func runESTMode(
 	isReenroll bool,
-	estURL, hostCfgPath, factoryDir, deviceCertsDir, envFlag string,
+	estURL, hostCfgPath, factoryDir, deviceCertsDir, operationalCA, envFlag string,
 	skipEgress bool,
 	output string,
 	stdout, stderr io.Writer,
@@ -125,12 +126,13 @@ func runESTMode(
 	}
 
 	opts := pki2.ESTClientOptions{
-		ESTURL:          estURL,
-		HostConfigPath:  hostCfgPath,
-		FactoryDir:      factoryDir,
-		DeviceCertsDir:  deviceCertsDir,
-		HostEnvironment: effectiveEnv,
-		SkipEgressCheck: skipEgress,
+		ESTURL:            estURL,
+		HostConfigPath:    hostCfgPath,
+		FactoryDir:        factoryDir,
+		DeviceCertsDir:    deviceCertsDir,
+		OperationalCAPath: operationalCA,
+		HostEnvironment:   effectiveEnv,
+		SkipEgressCheck:   skipEgress,
 	}
 
 	var res *pki2.ESTEnrollmentResult
@@ -162,7 +164,7 @@ func runESTMode(
 }
 
 func runVerifyOperational(
-	factoryDir, deviceCertsDir, hostCfgPath, envFlag, output string,
+	factoryDir, deviceCertsDir, operationalCA, hostCfgPath, envFlag, output string,
 	stdout, stderr io.Writer,
 ) int {
 	effectiveEnv, err := resolveEffectiveEnvironment(hostCfgPath, envFlag)
@@ -172,9 +174,10 @@ func runVerifyOperational(
 	}
 
 	res, err := pki2.VerifyOperationalCredentials(pki2.OperationalVerificationOptions{
-		FactoryDir:      factoryDir,
-		DeviceCertsDir:  deviceCertsDir,
-		HostEnvironment: effectiveEnv,
+		FactoryDir:        factoryDir,
+		DeviceCertsDir:    deviceCertsDir,
+		OperationalCAPath: operationalCA,
+		HostEnvironment:   effectiveEnv,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "OPERATIONAL_VERIFICATION_FAILED: %v\n", err)

@@ -179,10 +179,11 @@ func VerifyCertificateChain(leaf *x509.Certificate, intermediates []*x509.Certif
 
 // OperationalVerificationOptions configures VerifyOperationalCredentials.
 type OperationalVerificationOptions struct {
-	FactoryDir      string
-	DeviceCertsDir  string
-	HostEnvironment Environment
-	Now             time.Time
+	FactoryDir        string
+	DeviceCertsDir    string
+	OperationalCAPath string
+	HostEnvironment   Environment
+	Now               time.Time
 }
 
 // OperationalVerificationResult describes validated operational device credentials.
@@ -217,9 +218,9 @@ func VerifyOperationalCredentials(opts OperationalVerificationOptions) (*Operati
 		now = time.Now().UTC()
 	}
 
-	birthCA, err := LoadCABundle(filepath.Join(factoryDir, "birth.ca"), env)
+	opTrust, err := loadOperationalTrust(factoryDir, opts.OperationalCAPath, env)
 	if err != nil {
-		return nil, fmt.Errorf("pki2: load factory birth.ca: %w", err)
+		return nil, fmt.Errorf("pki2: %w", err)
 	}
 	serialBytes, err := os.ReadFile(filepath.Join(factoryDir, "serial.txt"))
 	if err != nil {
@@ -256,7 +257,7 @@ func VerifyOperationalCredentials(opts OperationalVerificationOptions) (*Operati
 			Profile:        ProfileOperational,
 			Leaf:           leaf,
 			Intermediates:  intermediates,
-			Trust:          birthCA,
+			Trust:          opTrust,
 			ExpectedSerial: serial,
 			Now:            now,
 		},

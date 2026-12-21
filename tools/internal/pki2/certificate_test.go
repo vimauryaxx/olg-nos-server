@@ -352,4 +352,41 @@ func TestVerifyOperationalCredentials(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected operational cert with 15-year birth lifetime to fail ProfileOperational validation")
 	}
+
+	// Separate pinned Operational Root CA must be honored when OperationalCAPath is provided.
+	opRoot := newTestCA(t, "Cloud Operational Root CA", false, nil, now)
+	opInter := newTestCA(t, "Cloud Operational Issuing CA", false, opRoot, now)
+	opRootPath := filepath.Join(t.TempDir(), "operational_roots.ca")
+	if err := os.WriteFile(opRootPath, opRoot.PEM, 0o444); err != nil {
+		t.Fatalf("write operational_roots.ca: %v", err)
+	}
+	_, sepKey, sepCertPEM := newTestLeaf(t, leafSpec{
+		CN:           serial,
+		Organization: []string{"OpenLAN"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.AddDate(2, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		Parent:       opInter,
+	})
+	sepDir := filepath.Join(t.TempDir(), "separate-op-root")
+	writeOpFiles(t, sepDir, sepCertPEM, sepKey, nil, opInter.PEM)
+	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+		FactoryDir:        factoryDir,
+		DeviceCertsDir:    sepDir,
+		OperationalCAPath: opRootPath,
+		HostEnvironment:   EnvProduction,
+		Now:               now,
+	}); err != nil {
+		t.Fatalf("expected operational cert chaining to pinned OperationalCAPath to pass: %v", err)
+	}
+	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+		FactoryDir:        factoryDir,
+		DeviceCertsDir:    validDir,
+		OperationalCAPath: opRootPath,
+		HostEnvironment:   EnvProduction,
+		Now:               now,
+	}); err == nil {
+		t.Fatal("expected operational cert chaining only to birth.ca to fail when OperationalCAPath pins a different root")
+	}
 }

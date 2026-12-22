@@ -135,7 +135,12 @@ func TestLifecycleHTTP202Exceeds600sPreservesSameCSRAndRecovers(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		seenCSRs = append(seenCSRs, body)
 		n := pollCount.Add(1)
-		if n <= 6 {
+		if n == 1 {
+			w.Header().Set("Retry-After", "300")
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if n <= 4 {
 			w.Header().Set("Retry-After", "120")
 			w.WriteHeader(http.StatusAccepted)
 			return
@@ -210,31 +215,55 @@ func TestLifecycleHTTP202Exceeds600sPreservesSameCSRAndRecovers(t *testing.T) {
 		},
 	}
 
-	// Simulate worker restart mid-202 (run 3 steps then resume in a fresh RunLifecycle call).
+	// Simulate worker restart mid-202:
+	// Step 1: VerifyIsolation fails (10s backoff)
+	// Step 2: Isolation succeeds, /simpleenroll returns 202 with Retry-After: 300
 	partialOpts := opts
-	partialOpts.MaxSteps = 3
+	partialOpts.MaxSteps = 2
 	_ = RunLifecycle(context.Background(), partialOpts)
 	if ucentralStarts.Load() != 0 {
 		t.Fatal("ucentral-client must not start while isolation failed or HTTP 202 is pending")
 	}
-	if rec := f.readCloudState(t); rec.State != CloudStateEnrollmentPending || !rec.PendingCSR {
+	if pollCount.Load() != 1 {
+		t.Fatalf("expected 1 EST poll after step 2, got %d", pollCount.Load())
+	}
+	rec := f.readCloudState(t)
+	if rec.State != CloudStateEnrollmentPending || !rec.PendingCSR {
 		t.Fatalf("expected ENROLLMENT_PENDING with PendingCSR=true, got %+v", rec)
 	}
+	wantNext300 := f.now.Add(10*time.Second + 300*time.Second).UTC().Format(time.RFC3339)
+	if rec.NextRetry != wantNext300 {
+		t.Fatalf("expected Retry-After: 300 to be honored (%s), got NextRetry=%s", wantNext300, rec.NextRetry)
+	}
 
-	// Resume lifecycle in a new worker run; total 202 wait exceeds 600s (6 * 120s = 720s).
+	// Simulate an early worker restart at +120s (before 300s has elapsed): must NOT poll EST early.
+	curTime = f.now.Add(10*time.Second + 120*time.Second)
+	done, wait, _, stepErr := RunLifecycleStep(context.Background(), opts, 0)
+	if done || stepErr != nil {
+		t.Fatalf("expected early step before Retry-After: 300 to remain pending, got done=%v err=%v", done, stepErr)
+	}
+	if pollCount.Load() != 1 {
+		t.Fatalf("worker must NOT poll EST before Retry-After: 300 expires (polls=%d)", pollCount.Load())
+	}
+	if wait != 180*time.Second {
+		t.Fatalf("expected remaining wait of 180s before 300s deadline, got %s", wait)
+	}
+	curTime = curTime.Add(wait)
+
+	// Resume lifecycle in a new worker run; total 202 wait exceeds 600s (300s + 3*120s = 660s).
 	if err := RunLifecycle(context.Background(), opts); err != nil {
 		t.Fatalf("RunLifecycle failed: %v", err)
 	}
-	if pollCount.Load() != 7 {
-		t.Fatalf("expected 7 EST polls (6 x 202 + 1 x 200), got %d", pollCount.Load())
+	if pollCount.Load() != 5 {
+		t.Fatalf("expected 5 EST polls (1 x 300s + 3 x 120s + 1 x 200), got %d", pollCount.Load())
 	}
 	for i := 1; i < len(seenCSRs); i++ {
 		if !bytes.Equal(seenCSRs[0], seenCSRs[i]) {
 			t.Fatalf("poll %d used a different CSR than poll 0", i)
 		}
 	}
-	if curTime.Sub(f.now) < 720*time.Second {
-		t.Fatalf("expected simulated clock to advance >= 720s across 6x120s 202s, got %s", curTime.Sub(f.now))
+	if curTime.Sub(f.now) < 660*time.Second {
+		t.Fatalf("expected simulated clock to advance >= 660s across 300s+3x120s 202s, got %s", curTime.Sub(f.now))
 	}
 	if ucentralStarts.Load() != 1 {
 		t.Fatalf("expected ucentral-client to start once, got %d", ucentralStarts.Load())
@@ -410,5 +439,81 @@ func TestLifecycleBlocksInvalidFactoryAndResetRace(t *testing.T) {
 	}
 	if ucentralCalled.Load() {
 		t.Fatal("ucentral-client must not start after reset marker is created")
+	}
+
+	// 3. /cacerts returning HTTP 403 must be classified as permanent (ENROLLMENT_BLOCKED).
+	f3 := newLifecycleFixture(t, true, true)
+	srv403 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/cacerts") {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		http.Error(w, "unexpected endpoint", http.StatusBadRequest)
+	}))
+	defer srv403.Close()
+	_ = os.WriteFile(f3.cfgPath, []byte(`{"est_url":"`+srv403.URL+`/.well-known/est","environment":"production"}`), 0o444)
+	srv403Pool := x509.NewCertPool()
+	srv403Pool.AddCert(srv403.Certificate())
+
+	var ucentral403Called atomic.Bool
+	done, _, _, err := RunLifecycleStep(context.Background(), LifecycleOptions{
+		BootContextPath:    f3.bootCtxPath,
+		LocalStatePath:     f3.localPath,
+		CloudStatePath:     f3.cloudPath,
+		RebootRequiredPath: f3.rebootPath,
+		LifecycleLockPath:  f3.lockPath,
+		HostEnvironment:    EnvProduction,
+		SkipEgressCheck:    true,
+		ExtraRootCAs:       srv403Pool,
+		VerifyIsolation:    func(context.Context, string) error { return nil },
+		StartUCentral:      func(context.Context, string) error { ucentral403Called.Store(true); return nil },
+	}, 0)
+	if !done || !IsPermanentESTError(err) {
+		t.Fatalf("expected /cacerts 403 to be permanent and stop retries, got done=%v err=%v", done, err)
+	}
+	if ucentral403Called.Load() {
+		t.Fatal("ucentral-client must not start on /cacerts 403")
+	}
+	if rec := f3.readCloudState(t); rec.State != CloudStateEnrollmentBlocked || !rec.Permanent {
+		t.Fatalf("expected ENROLLMENT_BLOCKED permanent state on /cacerts 403, got %+v", rec)
+	}
+
+	// 4. Missing consumer path (cert.pem) after EnrollStep must block ucentral-client start.
+	f4 := newLifecycleFixture(t, true, true)
+	var ucentralMissingConsumer atomic.Bool
+	done, _, _, err = RunLifecycleStep(context.Background(), LifecycleOptions{
+		BootContextPath:    f4.bootCtxPath,
+		LocalStatePath:     f4.localPath,
+		CloudStatePath:     f4.cloudPath,
+		RebootRequiredPath: f4.rebootPath,
+		LifecycleLockPath:  f4.lockPath,
+		HostEnvironment:    EnvProduction,
+		VerifyIsolation:    func(context.Context, string) error { return nil },
+		StartUCentral:      func(context.Context, string) error { ucentralMissingConsumer.Store(true); return nil },
+		EnrollStep: func(ctx context.Context, estOpts ESTClientOptions, pending *PendingEnrollState) (*ESTEnrollmentResult, *PendingEnrollState, error) {
+			// Write valid operational.pem/operational.ca/key.pem, but omit consumer cert.pem symlink.
+			opKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			_, _, opCertPEM := newTestLeaf(t, leafSpec{
+				CN:           f4.serial,
+				NotBefore:    f4.now.Add(-time.Hour),
+				NotAfter:     f4.now.AddDate(2, 0, 0),
+				KeyUsage:     x509.KeyUsageDigitalSignature,
+				ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+				SigAlg:       x509.ECDSAWithSHA256,
+				SignerKey:    opKey,
+				Parent:       f4.intCA,
+			})
+			opKeyDER, _ := x509.MarshalPKCS8PrivateKey(opKey)
+			_ = os.WriteFile(filepath.Join(f4.deviceDir, "operational.pem"), opCertPEM, 0o644)
+			_ = os.WriteFile(filepath.Join(f4.deviceDir, "operational.ca"), f4.intCA.PEM, 0o644)
+			_ = os.WriteFile(filepath.Join(f4.deviceDir, "key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: opKeyDER}), 0o600)
+			return &ESTEnrollmentResult{Serial: f4.serial}, nil, nil
+		},
+	}, 0)
+	if !done || err == nil || !strings.Contains(err.Error(), "cert.pem") {
+		t.Fatalf("expected missing consumer path cert.pem to fail post-install verification, got done=%v err=%v", done, err)
+	}
+	if ucentralMissingConsumer.Load() {
+		t.Fatal("ucentral-client must not start when consumer path cert.pem is missing")
 	}
 }

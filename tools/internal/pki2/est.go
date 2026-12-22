@@ -91,7 +91,8 @@ func (o *ESTClientOptions) withDefaults() ESTClientOptions {
 		out.HTTPTimeout = 30 * time.Second
 	}
 	if out.MaxRetryAfter <= 0 {
-		out.MaxRetryAfter = 2 * time.Minute
+		// Safety ceiling large enough not to truncate normal EST Retry-After delays (e.g. 300s+).
+		out.MaxRetryAfter = 24 * time.Hour
 	}
 	if out.Now == nil {
 		out.Now = func() time.Time { return time.Now().UTC() }
@@ -450,7 +451,12 @@ func fetchCACerts(ctx context.Context, baseURL string, client *http.Client) ([]*
 		return nil, fmt.Errorf("est: read /cacerts response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("est: GET /cacerts returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, &ESTHTTPError{
+			Method:     http.MethodGet,
+			Endpoint:   baseURL + "/cacerts",
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(body)),
+		}
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if !strings.Contains(ct, "application/pkcs7-mime") {
@@ -561,13 +567,18 @@ func parseRetryAfter(raw string, now time.Time, maxDelay time.Duration) time.Dur
 
 // ESTHTTPError represents a non-200/202 HTTP status from an EST endpoint.
 type ESTHTTPError struct {
+	Method     string
 	Endpoint   string
 	StatusCode int
 	Body       string
 }
 
 func (e *ESTHTTPError) Error() string {
-	return fmt.Sprintf("est: POST %s returned HTTP %d: %s", e.Endpoint, e.StatusCode, e.Body)
+	method := e.Method
+	if method == "" {
+		method = http.MethodPost
+	}
+	return fmt.Sprintf("est: %s %s returned HTTP %d: %s", method, e.Endpoint, e.StatusCode, e.Body)
 }
 
 // ESTPendingError indicates the EST server returned HTTP 202 Accepted with Retry-After.

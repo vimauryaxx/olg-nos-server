@@ -1,6 +1,7 @@
 package pki2
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/tls"
@@ -275,14 +276,8 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 		return false, backoff, failureAttempt + 1, err
 	}
 
-	// F52 #4: Reuse valid existing operational credentials without contacting EST.
-	if _, err := opts.VerifyOperational(OperationalVerificationOptions{
-		FactoryDir:        factoryDir,
-		DeviceCertsDir:    deviceDir,
-		OperationalCAPath: opCAPath,
-		HostEnvironment:   opts.HostEnvironment,
-		Now:               now,
-	}); err == nil {
+	// F52 #4: Reuse valid existing operational credentials (and consumer paths) without contacting EST.
+	if err := verifyInstalledOperationalAndConsumerPaths(opts, factoryDir, deviceDir, opCAPath, now); err == nil {
 		_ = os.Remove(filepath.Join(deviceDir, PendingEnrollFileName))
 		if isResetActive(opts.RebootRequiredPath) || ctx.Err() != nil {
 			return true, 0, failureAttempt, errors.New("lifecycle: reset or cancellation before starting ucentral-client")
@@ -403,6 +398,18 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 	latestCtx, ctxErr := loadBootPKI2Context(opts.BootContextPath)
 	if ctxErr != nil || latestCtx.BootID != bootCtx.BootID || !latestCtx.FactoryVerified {
 		return true, 0, failureAttempt, errors.New("lifecycle: boot context changed or invalidated during EST enrollment")
+	}
+
+	// Revalidate the installed active credential set and consumer paths from disk before starting ucentral-client.
+	if err := verifyInstalledOperationalAndConsumerPaths(opts, factoryDir, deviceDir, opCAPath, opts.Now()); err != nil {
+		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+			State:     CloudStateEnrollmentBlocked,
+			Serial:    bootCtx.Serial,
+			LastError: fmt.Sprintf("installed operational credential verification failed: %v", err),
+			Permanent: true,
+			UpdatedAt: opts.Now().Format(time.RFC3339),
+		})
+		return true, 0, failureAttempt, fmt.Errorf("%w: %v", errPermanentValidation, err)
 	}
 
 	if err := opts.StartUCentral(ctx, composeFile); err != nil {
@@ -779,4 +786,31 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func verifyInstalledOperationalAndConsumerPaths(
+	opts LifecycleOptions,
+	factoryDir, deviceDir, opCAPath string,
+	now time.Time,
+) error {
+	if _, err := opts.VerifyOperational(OperationalVerificationOptions{
+		FactoryDir:        factoryDir,
+		DeviceCertsDir:    deviceDir,
+		OperationalCAPath: opCAPath,
+		HostEnvironment:   opts.HostEnvironment,
+		Now:               now,
+	}); err != nil {
+		return err
+	}
+	for _, name := range []string{"cert.pem", "ca.pem", "key.pem"} {
+		p := filepath.Join(deviceDir, name)
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("consumer path %q unreadable: %w", p, err)
+		}
+		if len(bytes.TrimSpace(data)) == 0 {
+			return fmt.Errorf("consumer path %q is empty", p)
+		}
+	}
+	return nil
 }

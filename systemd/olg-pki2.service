@@ -1,0 +1,14 @@
+[Unit]
+Description=OpenLAN Gateway (OLG) PKI 2.0 & Cloud Onboarding Lifecycle Service
+After=olg-orchestrator.service docker.service
+Wants=olg-orchestrator.service docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/opt/olg/tools/pki2_client --mode lifecycle
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target

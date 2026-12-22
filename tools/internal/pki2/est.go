@@ -507,77 +507,121 @@ func postESTEnroll(
 ) ([]*x509.Certificate, error) {
 	const maxPolls = 5
 	for attempt := 0; attempt < maxPolls; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(csrB64))
-		if err != nil {
-			return nil, err
+		certs, err := postESTEnrollOnce(ctx, endpoint, csrB64, client, opts)
+		if err == nil {
+			return certs, nil
 		}
-		req.Header.Set("Content-Type", "application/pkcs10")
-		req.Header.Set("Accept", "application/pkcs7-mime; smime-type=certs-only, application/pkcs7-mime")
-
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("est: POST %s failed: %w", endpoint, err)
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, fmt.Errorf("est: read %s response: %w", endpoint, readErr)
-		}
-
-		if resp.StatusCode == http.StatusAccepted {
-			delay := parseRetryAfter(resp.Header.Get("Retry-After"), opts.MaxRetryAfter)
-			if err := opts.Sleep(ctx, delay); err != nil {
-				return nil, err
+		var pendingErr *ESTPendingError
+		if errors.As(err, &pendingErr) {
+			if sleepErr := opts.Sleep(ctx, pendingErr.RetryAfter); sleepErr != nil {
+				return nil, sleepErr
 			}
 			continue
 		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("est: POST %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
-		}
-
-		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		if !strings.Contains(ct, "application/pkcs7-mime") {
-			return nil, fmt.Errorf("est: unexpected %s Content-Type %q", endpoint, resp.Header.Get("Content-Type"))
-		}
-		der, err := DecodeBase64Body(body)
-		if err != nil {
-			return nil, fmt.Errorf("est: decode %s payload: %w", endpoint, err)
-		}
-		return ParsePKCS7CertsOnly(der)
+		return nil, err
 	}
 	return nil, fmt.Errorf("est: %s remained in HTTP 202 pending state after %d polls", endpoint, maxPolls)
 }
 
-func parseRetryAfter(raw string, maxDelay time.Duration) time.Duration {
+func parseRetryAfter(raw string, now time.Time, maxDelay time.Duration) time.Duration {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		d := 60 * time.Second
-		if d > maxDelay {
+		if maxDelay > 0 && d > maxDelay {
 			return maxDelay
 		}
 		return d
 	}
 	if secs, err := strconv.Atoi(raw); err == nil && secs >= 0 {
 		d := time.Duration(secs) * time.Second
-		if d > maxDelay {
+		if maxDelay > 0 && d > maxDelay {
 			return maxDelay
 		}
 		return d
 	}
 	if t, err := http.ParseTime(raw); err == nil {
-		d := time.Until(t)
+		d := t.Sub(now)
 		if d < 0 {
 			return 0
 		}
-		if d > maxDelay {
+		if maxDelay > 0 && d > maxDelay {
 			return maxDelay
 		}
 		return d
 	}
-	if 60*time.Second > maxDelay {
+	d := 60 * time.Second
+	if maxDelay > 0 && d > maxDelay {
 		return maxDelay
 	}
-	return 60 * time.Second
+	return d
+}
+
+// ESTHTTPError represents a non-200/202 HTTP status from an EST endpoint.
+type ESTHTTPError struct {
+	Endpoint   string
+	StatusCode int
+	Body       string
+}
+
+func (e *ESTHTTPError) Error() string {
+	return fmt.Sprintf("est: POST %s returned HTTP %d: %s", e.Endpoint, e.StatusCode, e.Body)
+}
+
+// ESTPendingError indicates the EST server returned HTTP 202 Accepted with Retry-After.
+type ESTPendingError struct {
+	RetryAfter time.Duration
+}
+
+func (e *ESTPendingError) Error() string {
+	return fmt.Sprintf("est: enrollment pending (HTTP 202, retry-after=%s)", e.RetryAfter)
+}
+
+func postESTEnrollOnce(
+	ctx context.Context,
+	endpoint string,
+	csrB64 []byte,
+	client *http.Client,
+	opts ESTClientOptions,
+) ([]*x509.Certificate, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(csrB64))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/pkcs10")
+	req.Header.Set("Accept", "application/pkcs7-mime; smime-type=certs-only, application/pkcs7-mime")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("est: POST %s failed: %w", endpoint, err)
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("est: read %s response: %w", endpoint, readErr)
+	}
+	if resp.StatusCode == http.StatusAccepted {
+		delay := parseRetryAfter(resp.Header.Get("Retry-After"), opts.Now(), opts.MaxRetryAfter)
+		return nil, &ESTPendingError{RetryAfter: delay}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &ESTHTTPError{
+			Endpoint:   endpoint,
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(body)),
+		}
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.Contains(ct, "application/pkcs7-mime") {
+		return nil, fmt.Errorf("est: unexpected %s Content-Type %q", endpoint, resp.Header.Get("Content-Type"))
+	}
+	der, err := DecodeBase64Body(body)
+	if err != nil {
+		return nil, fmt.Errorf("est: decode %s payload: %w", endpoint, err)
+	}
+	return ParsePKCS7CertsOnly(der)
 }
 
 func splitLeafAndIntermediates(

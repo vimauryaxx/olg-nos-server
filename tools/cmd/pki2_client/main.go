@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/routerarchitects/olg-ubuntu-orchestrator/tools/internal/pki2"
 )
@@ -23,7 +25,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	fs := flag.NewFlagSet("pki2_client", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	mode := fs.String("mode", "", "Operation mode (supported: verify-factory, verify-operational, validate-config, enroll, reenroll)")
+	mode := fs.String("mode", "", "Operation mode (supported: verify-factory, verify-operational, validate-config, enroll, reenroll, lifecycle, status)")
 	factoryDir := fs.String("factory-dir", pki2.DefaultFactoryDir, "Factory credentials directory")
 	deviceCertsDir := fs.String("device-certs-dir", pki2.DefaultDeviceCertsDir, "Operational device certificates directory")
 	operationalCA := fs.String("operational-ca", "", "Optional pinned operational root CA bundle PEM path (defaults to /usr/share/olg/pki2/operational_roots.ca if present, else birth.ca)")
@@ -31,6 +33,12 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	bootRecord := fs.String("boot-record", pki2.DefaultBootVerificationRecord, "Same-boot VFIO verification record path")
 	ifaceMap := fs.String("interface-map", pki2.DefaultInterfaceMapPath, "Runtime interface_map.json path")
 	hostCfgPath := fs.String("host-config", defaultHostConfigPath, "Trusted host PKI 2.0 configuration path")
+	bootContextPath := fs.String("boot-context", pki2.DefaultBootContextPath, "Boot PKI2 context path for lifecycle mode")
+	localStatePath := fs.String("local-state", pki2.DefaultLocalStatePath, "Local readiness state path")
+	cloudStatePath := fs.String("cloud-state", pki2.DefaultCloudStatePath, "Cloud onboarding state path")
+	rebootReqPath := fs.String("reboot-required", pki2.DefaultRebootRequiredPath, "Reset reboot-required marker path")
+	lifecycleLockPath := fs.String("lifecycle-lock", pki2.DefaultLifecycleLockPath, "Lifecycle worker lock path")
+	composeFile := fs.String("compose-file", pki2.DefaultComposeFilePath, "Docker Compose file path")
 	estURL := fs.String("est-url", "", "Override EST server URL or host:port")
 	envFlag := fs.String("env", "", "Effective PKI environment (production, qa, development)")
 	wanPCI := fs.String("wan-pci", "", "WAN PCI controller BDF (e.g. 0000:02:00.0)")
@@ -50,12 +58,16 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 		return runVerifyOperational(*factoryDir, *deviceCertsDir, *operationalCA, *hostCfgPath, *envFlag, *output, stdout, stderr)
 	case "enroll", "reenroll":
 		return runESTMode(strings.TrimSpace(*mode) == "reenroll", *estURL, *hostCfgPath, *factoryDir, *deviceCertsDir, *operationalCA, *envFlag, *skipEgress, *output, stdout, stderr)
+	case "lifecycle":
+		return runLifecycleMode(*estURL, *hostCfgPath, *factoryDir, *deviceCertsDir, *operationalCA, *bootContextPath, *localStatePath, *cloudStatePath, *rebootReqPath, *lifecycleLockPath, *composeFile, *envFlag, *skipEgress, stderr)
+	case "status":
+		return runStatusMode(*localStatePath, *cloudStatePath, *output, stdout, stderr)
 	case "verify-factory":
 	case "":
-		fmt.Fprintln(stderr, "pki2_client: --mode is required (supported: verify-factory, verify-operational, validate-config, enroll, reenroll)")
+		fmt.Fprintln(stderr, "pki2_client: --mode is required (supported: verify-factory, verify-operational, validate-config, enroll, reenroll, lifecycle, status)")
 		return 2
 	default:
-		fmt.Fprintf(stderr, "pki2_client: unsupported mode %q (supported: verify-factory, verify-operational, validate-config, enroll, reenroll)\n", *mode)
+		fmt.Fprintf(stderr, "pki2_client: unsupported mode %q (supported: verify-factory, verify-operational, validate-config, enroll, reenroll, lifecycle, status)\n", *mode)
 		return 2
 	}
 
@@ -254,4 +266,77 @@ func resolveEffectiveEnvironment(hostCfgPath, cliEnv string) (pki2.Environment, 
 		return cfg.Environment, nil
 	}
 	return pki2.EnvProduction, nil
+}
+
+func runLifecycleMode(
+	estURL, hostCfgPath, factoryDir, deviceCertsDir, operationalCA string,
+	bootContextPath, localStatePath, cloudStatePath, rebootReqPath, lifecycleLockPath, composeFile string,
+	envFlag string,
+	skipEgress bool,
+	stderr io.Writer,
+) int {
+	effectiveEnv, err := resolveEffectiveEnvironment(hostCfgPath, envFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", pki2.ErrCodeEnvironmentMismatch, err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	err = pki2.RunLifecycle(ctx, pki2.LifecycleOptions{
+		BootContextPath:    bootContextPath,
+		LocalStatePath:     localStatePath,
+		CloudStatePath:     cloudStatePath,
+		RebootRequiredPath: rebootReqPath,
+		LifecycleLockPath:  lifecycleLockPath,
+		ESTURL:             estURL,
+		HostConfigPath:     hostCfgPath,
+		FactoryDir:         factoryDir,
+		DeviceCertsDir:     deviceCertsDir,
+		OperationalCAPath:  operationalCA,
+		ComposeFile:        composeFile,
+		HostEnvironment:    effectiveEnv,
+		SkipEgressCheck:    skipEgress,
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(stderr, "PKI_LIFECYCLE_STOPPED: %v\n", err)
+		// Permanent blocks return 0 so systemd Restart=on-failure stops rapid retries
+		// until corrected or explicitly restarted.
+		if pki2.IsPermanentESTError(err) || strings.Contains(err.Error(), "factory identity not verified") || strings.Contains(err.Error(), "reset in progress") {
+			return 0
+		}
+		return 1
+	}
+	return 0
+}
+
+func runStatusMode(localStatePath, cloudStatePath, output string, stdout, stderr io.Writer) int {
+	rep, err := pki2.LoadStatusReport(localStatePath, cloudStatePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "pki2_client: load status: %v\n", err)
+		return 1
+	}
+	switch strings.ToLower(strings.TrimSpace(output)) {
+	case "json":
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			fmt.Fprintf(stderr, "pki2_client: encode status JSON: %v\n", err)
+			return 1
+		}
+	case "text", "":
+		fmt.Fprintf(stdout, "Local state: %s\n", rep.LocalState.State)
+		fmt.Fprintf(stdout, "Cloud state: %s\n", rep.CloudState.State)
+		if rep.CloudState.LastError != "" {
+			fmt.Fprintf(stdout, "  last_error: %s\n", rep.CloudState.LastError)
+		}
+		if rep.CloudState.NextRetry != "" {
+			fmt.Fprintf(stdout, "  next_retry: %s\n", rep.CloudState.NextRetry)
+		}
+	default:
+		fmt.Fprintf(stderr, "pki2_client: unsupported --output format %q\n", output)
+		return 2
+	}
+	return 0
 }

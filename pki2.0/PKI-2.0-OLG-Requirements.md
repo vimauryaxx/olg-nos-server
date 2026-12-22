@@ -983,13 +983,21 @@ olg-ubuntu-orchestrator/
 │   ├── startup_node.sh             # [Existing] Phase 4 & 7 updated for PKI 2.0 gating
 │   └── reset_appliance.sh          # [Existing] Reset script preserving OLG_CERTS
 └── systemd/
-    ├── olg-orchestrator.service    # [Existing] Master node orchestrator
+    ├── olg-orchestrator.service    # [Existing] Master local boot orchestrator (local readiness only)
+    ├── olg-pki2.service            # [NEW] Independent PKI 2.0 & cloud onboarding lifecycle service
     ├── olg-pki-discovery.service   # [NEW] Background cloud discovery daemon
     └── olg-pki-monitor.timer       # [NEW] Hourly certificate expiration timer
 ```
 
 ### 5.1 Component Responsibilities
-* **`tools/pki2_client.go`:** Native Go CLI implementing RFC 7030 EST. Performs CSR generation, mTLS HTTP POST/GET, HTTP 202 retry-after scheduling, PKCS#7 SignedData unwrapping, and atomic file staging.
+* **`olg-orchestrator.service` (`scripts/startup_node.sh`):** Owns **local readiness only** (factory verification, hardware/interface mapping, NATS, VFIO binding, and VyOS startup/reconciliation). Cloud/EST/Docker isolation failures never fail or restart `olg-orchestrator.service`; instead it records `/run/olg/local-state.json` (`READY`) and `/run/olg/boot-pki2-context.json` and triggers `olg-pki2.service` asynchronously.
+* **`olg-pki2.service` (`pki2_client --mode lifecycle`):** Independently supervised service (`Type=simple`, `Restart=on-failure`) owning cloud onboarding:
+  - Enforces single-worker locking (`/run/olg/pki2-lifecycle.lock`) and verifies current-boot factory identity (`factory_verified == true`) and bounded `ucentral-client` isolation (`ISOLATION_FAILURE` retries independently with backoff without affecting VyOS).
+  - Reuses valid existing operational credentials on reboot without contacting EST.
+  - Performs WAN-aware EST enrollment with durable HTTP `202` state (`/etc/olg/device-certs/pending-enroll.json`, preserving the same CSR and `Retry-After` across restarts/600s+), exponential backoff (capped at 60s) for transient errors (WAN/DNS/503/timeout), and immediate park (`ENROLLMENT_BLOCKED`) for permanent errors (`400/401/403/404`, invalid cert, invalid factory identity).
+  - Exposes separated diagnostics via `/run/olg/local-state.json`, `/run/olg/cloud-state.json`, and `pki2_client --mode status`.
+  - **Reset interaction (`scripts/reset_appliance.sh`):** Reset sets `/run/olg/reboot-required`, acquires `/run/olg/orchestrator.lock`, stops `olg-pki2`, `olg-orchestrator`, and `ucentral-client`, and clears `/etc/olg/device-certs/*` (including `pending-enroll.json`) and `/run/olg/{boot-pki2-context,cloud-state,local-state}.json`. In-flight EST responses check `/run/olg/reboot-required`, context cancellation, and `boot_id` before installing credentials or starting `ucentral-client`.
+* **`tools/pki2_client.go`:** Native Go CLI implementing RFC 7030 EST, lifecycle supervision (`--mode lifecycle`), and separated diagnostics (`--mode status`).
 * **`tools/pki2_discovery.go`:** Native Go daemon. Subscribes to NATS JetStream bucket `discovery_state` for WAN DHCP options, runs the 5-state discovery FSM, queries DNS CAA records, coordinates EST enrollment, updates `/etc/olg/client/config.json`, and manages Docker container lifecycles.
 * **VyOS DHCP Hook (`/etc/dhcp/dhclient-exit-hooks.d/olg-discovery`):** Shell hook executed by `dhclient` inside VyOS. Captures Options 138 and 224, writing them to a shared state file.
 * **`vyos-nats-agent`:** Reads the DHCP state file and publishes updates to NATS JetStream KV bucket `discovery_state`.

@@ -339,3 +339,45 @@ func TestPKI2ClientVerifyOperationalCLI(t *testing.T) {
 		t.Fatalf("unexpected serial in result: %+v", res)
 	}
 }
+
+func TestPKI2ClientStatusCLI(t *testing.T) {
+	dir := t.TempDir()
+	localPath := filepath.Join(dir, "local-state.json")
+	cloudPath := filepath.Join(dir, "cloud-state.json")
+	_ = os.WriteFile(localPath, []byte(`{"state":"READY","vyos":"reachable","nats":"ready"}`), 0o644)
+	_ = os.WriteFile(cloudPath, []byte(`{"state":"ENROLLMENT_PENDING","last_error":"EST unavailable","next_retry":"2026-12-22T12:05:00Z"}`), 0o644)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"--mode", "status",
+		"--local-state", localPath,
+		"--cloud-state", cloudPath,
+		"--output", "text",
+	}, &stdout, &stderr, stubInspector{})
+	if code != 0 {
+		t.Fatalf("expected status text mode exit 0, got %d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "Local state: READY") || !strings.Contains(out, "Cloud state: ENROLLMENT_PENDING") || !strings.Contains(out, "last_error: EST unavailable") {
+		t.Fatalf("unexpected status text output:\n%s", out)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"--mode", "status",
+		"--local-state", localPath,
+		"--cloud-state", cloudPath,
+		"--output", "json",
+	}, &stdout, &stderr, stubInspector{})
+	if code != 0 {
+		t.Fatalf("expected status json mode exit 0, got %d stderr=%s", code, stderr.String())
+	}
+	var rep pki2.StatusReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal status JSON: %v", err)
+	}
+	if rep.LocalState.State != "READY" || rep.CloudState.State != pki2.CloudStateEnrollmentPending {
+		t.Fatalf("unexpected status report: %+v", rep)
+	}
+}

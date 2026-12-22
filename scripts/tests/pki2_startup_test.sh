@@ -297,9 +297,13 @@ printf 'birth-cert' > "$RESET_ROOT/etc/olg/factory/birth.crt"
 printf 'mfg-pub' > "$RESET_ROOT/usr/share/olg/pki2/manufacturing_root.pub"
 printf '{"est_url":"https://est.example.com"}\n' > "$RESET_ROOT/usr/share/olg/pki2/config.json"
 printf 'op-cert' > "$RESET_ROOT/etc/olg/device-certs/operational.pem"
+printf '{}' > "$RESET_ROOT/etc/olg/device-certs/pending-enroll.json"
 printf 'client-cfg' > "$RESET_ROOT/etc/olg/client/config.json"
 printf '{}' > "$RESET_ROOT/etc/ucentral/interface_map.json"
 printf '{}' > "$RESET_ROOT/run/olg/factory-verification.json"
+printf '{}' > "$RESET_ROOT/run/olg/boot-pki2-context.json"
+printf '{}' > "$RESET_ROOT/run/olg/cloud-state.json"
+printf '{}' > "$RESET_ROOT/run/olg/local-state.json"
 
 bash "$REPO_ROOT/scripts/reset_appliance.sh" --target-root "$RESET_ROOT" --no-reboot >/dev/null
 assert_eq "$(cat "$RESET_ROOT/etc/olg/factory/birth.crt")" "birth-cert" "reset must preserve birth.crt"
@@ -324,8 +328,8 @@ if ! grep -q "pki2_stop_ucentral_client" "$REPO_ROOT/scripts/reset_appliance.sh"
   echo "FAIL: reset_appliance.sh must reuse pki2_stop_ucentral_client" >&2
   exit 1
 fi
-if [ -e "$RESET_ROOT/etc/olg/device-certs/operational.pem" ] || [ -e "$RESET_ROOT/etc/olg/client/config.json" ] || [ -e "$RESET_ROOT/etc/ucentral/interface_map.json" ]; then
-  echo "FAIL: reset_appliance.sh did not clear operational state" >&2
+if [ -e "$RESET_ROOT/etc/olg/device-certs/operational.pem" ] || [ -e "$RESET_ROOT/etc/olg/device-certs/pending-enroll.json" ] || [ -e "$RESET_ROOT/etc/olg/client/config.json" ] || [ -e "$RESET_ROOT/etc/ucentral/interface_map.json" ] || [ -e "$RESET_ROOT/run/olg/boot-pki2-context.json" ] || [ -e "$RESET_ROOT/run/olg/cloud-state.json" ] || [ -e "$RESET_ROOT/run/olg/local-state.json" ]; then
+  echo "FAIL: reset_appliance.sh did not clear operational/lifecycle state" >&2
   exit 1
 fi
 
@@ -442,11 +446,37 @@ if pki2_verify_operational_certs "$TMP_DIR/pki2_fail" "$TMP_DIR/pki2.json" "$FAC
   echo "FAIL: pki2_verify_operational_certs should fail when pki2_client --mode verify-operational fails" >&2
   exit 1
 fi
-# startup_node.sh must gate ucentral-client on pki2_verify_operational_certs, not file presence alone
-if ! grep -q 'pki2_verify_operational_certs' "$REPO_ROOT/scripts/startup_node.sh"; then
-  echo "FAIL: startup_node.sh must call pki2_verify_operational_certs before cloud onboarding" >&2
+# 12. F25/F50/F52: Bounded docker timeout, separated local/cloud handoff, and status CLI
+HANG_BIN="$TMP_DIR/hang_bin"
+mkdir -p "$HANG_BIN"
+cat <<'EOF_HANG' > "$HANG_BIN/docker"
+#!/usr/bin/env bash
+sleep 30
+exit 0
+EOF_HANG
+chmod +x "$HANG_BIN/docker"
+t_start=$(date +%s)
+if PATH="$HANG_BIN:$PATH" PKI2_DOCKER_CMD_TIMEOUT=1 PKI2_ISOLATION_MAX_WAIT_SECS=2 PKI2_STOP_RETRY_DELAY=0 pki2_stop_ucentral_client "$COMPOSE_FILE" 3 2>/dev/null; then
+  echo "FAIL: hanging docker command must not report confirmed isolation" >&2
   exit 1
 fi
+t_elapsed=$(( $(date +%s) - t_start ))
+if [ "$t_elapsed" -ge 10 ]; then
+  echo "FAIL: hanging docker isolation check exceeded bounded timeout (${t_elapsed}s)" >&2
+  exit 1
+fi
+
+HANDOFF_DIR="$TMP_DIR/handoff"
+pki2_write_local_handoff "$HANDOFF_DIR/boot.json" "$HANDOFF_DIR/local.json" "$HANDOFF_DIR/cloud.json" "true" "089798eeb450" "false" "$COMPOSE_FILE" "$FACTORY_MNT" "$OP_DIR" "$TMP_DIR/pki2.json"
+assert_eq "$(jq -r '.state' "$HANDOFF_DIR/local.json")" "READY" "local state must be READY even on isolation failure"
+assert_eq "$(jq -r '.state' "$HANDOFF_DIR/cloud.json")" "ISOLATION_FAILURE" "cloud state must record ISOLATION_FAILURE"
+status_json=$("$PKI2_BIN" --mode status --local-state "$HANDOFF_DIR/local.json" --cloud-state "$HANDOFF_DIR/cloud.json" --output json)
+assert_eq "$(jq -r '.local.state' <<< "$status_json")" "READY" "status CLI local state"
+assert_eq "$(jq -r '.cloud.state' <<< "$status_json")" "ISOLATION_FAILURE" "status CLI cloud state"
+
+pki2_write_local_handoff "$HANDOFF_DIR/boot.json" "$HANDOFF_DIR/local.json" "$HANDOFF_DIR/cloud.json" "false" "" "true" "$COMPOSE_FILE" "$FACTORY_MNT" "$OP_DIR" "$TMP_DIR/pki2.json"
+assert_eq "$(jq -r '.state' "$HANDOFF_DIR/local.json")" "READY" "local state must remain READY when factory identity fails"
+assert_eq "$(jq -r '.state' "$HANDOFF_DIR/cloud.json")" "ENROLLMENT_BLOCKED" "cloud state must record ENROLLMENT_BLOCKED on invalid factory identity"
 
 if ! pki2_enroll_operational "$TMP_DIR/pki2_ok" "$TMP_DIR/pki2.json" "$FACTORY_MNT" "$OP_DIR" >/dev/null 2>&1; then
   echo "FAIL: pki2_enroll_operational should succeed when pki2_client succeeds" >&2

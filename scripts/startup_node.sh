@@ -831,8 +831,15 @@ PKI2_MFG_PUBKEY="${PKI2_MFG_PUBKEY:-/usr/share/olg/pki2/manufacturing_root.pub}"
 PKI2_BIN=$(pki2_find_client_bin "$TOOLS_DIR/pki2_client" "$BASE_DIR/tools/pki2_client" || true)
 PKI2_VERIFIED="false"
 
-# Ensure ucentral-client is not running prior to PKI 2.0 factory identity verification
-pki2_stop_ucentral_client "$OPT_OLG_DIR/docker-compose.yml"
+# Ensure ucentral-client is not running prior to PKI 2.0 factory identity verification.
+# Isolation failure must never abort local VyOS/NATS startup; instead it blocks EST/uCentral
+# and is retried independently by olg-pki2.service.
+CLOUD_ISOLATION_CONFIRMED="false"
+if pki2_stop_ucentral_client "$OPT_OLG_DIR/docker-compose.yml"; then
+  CLOUD_ISOLATION_CONFIRMED="true"
+else
+  log_error "ISOLATION_FAILURE: Could not confirm ucentral-client stopped; blocking EST and ucentral-client while continuing local startup."
+fi
 
 # Ensure device-certs directory is accessible (0755 root:root)
 chmod 0755 "$DEVICE_CERTS_DIR" 2>/dev/null || true
@@ -1040,20 +1047,14 @@ if ! "$KV_INIT_BIN" \
 fi
 log_info "VyOS declarative state seeded into NATS KV [OK]."
 
-OP_CERTS_VALID="false"
-if [ "$PKI2_VERIFIED" = "true" ] && pki2_has_operational_certs "$DEVICE_CERTS_DIR"; then
-  if pki2_verify_operational_certs "$PKI2_BIN" "$PKI2_CONFIG_FILE" "$PKI2_FACTORY_DIR" "$DEVICE_CERTS_DIR"; then
-    OP_CERTS_VALID="true"
-    pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "true"
+# Ensure ucentral-client stays stopped until olg-pki2.service completes isolation,
+# operational credential validation / EST enrollment, and authorization.
+if [ "$CLOUD_ISOLATION_CONFIRMED" != "true" ]; then
+  if pki2_stop_ucentral_client "$OPT_OLG_DIR/docker-compose.yml"; then
+    CLOUD_ISOLATION_CONFIRMED="true"
   else
-    log_warn "Existing operational certificates in $DEVICE_CERTS_DIR failed validation; keeping ucentral-client stopped and attempting post-VyOS EST enrollment."
-    pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "false"
+    log_warn "ISOLATION_FAILURE persists; olg-pki2.service will retry containment independently while local VyOS boots."
   fi
-else
-  if [ "$PKI2_VERIFIED" = "true" ]; then
-    log_info "Operational certificates absent in $DEVICE_CERTS_DIR; deferring ucentral-client start until post-VyOS EST enrollment."
-  fi
-  pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "false"
 fi
 
 # ------------------------------------------------------------------------------
@@ -1398,18 +1399,27 @@ else
   exit 1
 fi
 
-# Phase 4 EST Enrollment: when factory identity is verified and operational certs are missing
-# or failed validation, enroll against EST via VyOS WAN before starting ucentral-client.
-if [ "$PKI2_VERIFIED" = "true" ] && [ "$OP_CERTS_VALID" != "true" ]; then
-  if pki2_enroll_operational "$PKI2_BIN" "$PKI2_CONFIG_FILE" "$PKI2_FACTORY_DIR" "$DEVICE_CERTS_DIR" && \
-     pki2_verify_operational_certs "$PKI2_BIN" "$PKI2_CONFIG_FILE" "$PKI2_FACTORY_DIR" "$DEVICE_CERTS_DIR"; then
-    pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "true"
-  else
-    log_error "EST enrollment or operational credential validation failed; keeping ucentral-client stopped while VyOS local routing remains operational."
-  fi
+# Local readiness achieved: hand off cloud onboarding (operational cert check, EST enrollment,
+# backoff/retry, and ucentral-client start) to independent olg-pki2.service without blocking
+# olg-orchestrator's startup deadline.
+pki2_write_local_handoff \
+  "/run/olg/boot-pki2-context.json" \
+  "/run/olg/local-state.json" \
+  "/run/olg/cloud-state.json" \
+  "$PKI2_VERIFIED" \
+  "$SYS_SERIAL" \
+  "$CLOUD_ISOLATION_CONFIRMED" \
+  "$OPT_OLG_DIR/docker-compose.yml" \
+  "$PKI2_FACTORY_DIR" \
+  "$DEVICE_CERTS_DIR" \
+  "$PKI2_CONFIG_FILE"
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl start --no-block olg-pki2.service >/dev/null 2>&1 || \
+    log_warn "Could not trigger olg-pki2.service asynchronously; systemd will manage it independently."
 fi
 
 log_info "================================================================="
-log_info "OLG Node Orchestrator completed successfully."
+log_info "OLG Node Orchestrator local readiness completed successfully."
 log_info "================================================================="
 exit 0

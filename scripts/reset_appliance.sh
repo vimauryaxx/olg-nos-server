@@ -51,6 +51,10 @@ fi
 # 3. Quiesce credential-consuming services before deleting operational state.
 if [ -z "$TARGET_ROOT" ]; then
   if command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl stop olg-pki2 >/dev/null 2>&1 || systemctl is-active --quiet olg-pki2 2>/dev/null; then
+      log_error "Failed to stop olg-pki2; aborting reset without deleting operational state."
+      exit 1
+    fi
     if ! systemctl stop olg-orchestrator >/dev/null 2>&1 || systemctl is-active --quiet olg-orchestrator 2>/dev/null; then
       log_error "Failed to stop olg-orchestrator; aborting reset without deleting operational state."
       exit 1
@@ -72,6 +76,9 @@ rm -f  "${TARGET_ROOT}/etc/olg/discovery.state.json"
 rm -f  "${TARGET_ROOT}/etc/olg/credential-generation.json"
 rm -f  "${TARGET_ROOT}/etc/ucentral/interface_map.json"
 rm -f  "${TARGET_ROOT}/run/olg/factory-verification.json"
+rm -f  "${TARGET_ROOT}/run/olg/boot-pki2-context.json"
+rm -f  "${TARGET_ROOT}/run/olg/cloud-state.json"
+rm -f  "${TARGET_ROOT}/run/olg/local-state.json"
 
 echo "OLG operational state cleared; /etc/olg/factory preserved. Full system reboot is required."
 if [ -z "$TARGET_ROOT" ] && [ "$NO_REBOOT" != "true" ]; then

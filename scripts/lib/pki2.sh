@@ -26,8 +26,21 @@ pki2_validate_runtime_config() {
   return 0
 }
 
+# _pki2_run_docker_compose <timeout_secs> <args...>
+# Runs docker compose with an individual command timeout when `timeout` is available.
+_pki2_run_docker_compose() {
+  local cmd_timeout="${1:-5}"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 2 "$cmd_timeout" docker compose "$@"
+  else
+    docker compose "$@"
+  fi
+}
+
 # pki2_stop_ucentral_client <compose_file> [max_attempts]
-# Stops ucentral-client with bounded retries and confirms inactivity without ignoring status query errors.
+# Stops ucentral-client with per-command timeouts, bounded overall wait, and explicit
+# status verification without ignoring status query errors.
 # Returns:
 #   0 -> confirmed inactive
 #   1 -> stop failed or container remained active
@@ -36,22 +49,31 @@ pki2_stop_ucentral_client() {
   local compose_file="${1:-}"
   local max_attempts="${2:-3}"
   local retry_delay="${PKI2_STOP_RETRY_DELAY:-1}"
+  local cmd_timeout="${PKI2_DOCKER_CMD_TIMEOUT:-5}"
+  local max_wait="${PKI2_ISOLATION_MAX_WAIT_SECS:-15}"
 
   if [ -z "$compose_file" ] || [ ! -f "$compose_file" ]; then
     log_error "ISOLATION_FAILURE: Cannot stop ucentral-client; compose file '${compose_file:-<empty>}' is missing."
     return 1
   fi
 
-  local attempt=1 stop_rc=0 ps_rc=0 running_id="" last_err="stop_failed"
+  local start_ts now_ts attempt=1 stop_rc=0 ps_rc=0 running_id="" last_err="stop_failed"
+  start_ts=$(date +%s)
   while [ "$attempt" -le "$max_attempts" ]; do
+    now_ts=$(date +%s)
+    if [ $((now_ts - start_ts)) -ge "$max_wait" ]; then
+      log_error "ISOLATION_FAILURE: Bounded overall isolation wait (${max_wait}s) exceeded."
+      break
+    fi
+
     stop_rc=0
-    docker compose -f "$compose_file" stop ucentral-client >/dev/null 2>&1 || stop_rc=$?
+    _pki2_run_docker_compose "$cmd_timeout" -f "$compose_file" stop ucentral-client >/dev/null 2>&1 || stop_rc=$?
     if [ "$stop_rc" -ne 0 ] && [ "$attempt" -gt 1 ]; then
-      docker compose -f "$compose_file" kill ucentral-client >/dev/null 2>&1 || true
+      _pki2_run_docker_compose "$cmd_timeout" -f "$compose_file" kill ucentral-client >/dev/null 2>&1 || true
     fi
 
     ps_rc=0
-    running_id=$(docker compose -f "$compose_file" ps -q --status running ucentral-client 2>/dev/null) || ps_rc=$?
+    running_id=$(_pki2_run_docker_compose "$cmd_timeout" -f "$compose_file" ps -q --status running ucentral-client 2>/dev/null) || ps_rc=$?
 
     if [ "$ps_rc" -eq 0 ] && [ -z "$running_id" ]; then
       return 0
@@ -63,7 +85,7 @@ pki2_stop_ucentral_client() {
     elif [ -n "$running_id" ]; then
       last_err="still_running"
       log_error "ucentral-client ($running_id) still active after stop (attempt $attempt/$max_attempts)."
-      docker compose -f "$compose_file" kill ucentral-client >/dev/null 2>&1 || true
+      _pki2_run_docker_compose "$cmd_timeout" -f "$compose_file" kill ucentral-client >/dev/null 2>&1 || true
     else
       last_err="stop_failed"
     fi
@@ -221,6 +243,85 @@ pki2_enroll_operational() {
   rm -f "$err_file"
   log_error "EST operational enrollment failed: ${err_msg:-unknown error}"
   return 1
+}
+
+# pki2_write_local_handoff <boot_ctx_file> <local_state_file> <cloud_state_file> <factory_verified> <serial> <isolation_confirmed> <compose_file> <factory_dir> <device_certs_dir> <config_file>
+# Writes separated local readiness and boot PKI2 handoff context for olg-pki2.service.
+pki2_write_local_handoff() {
+  local boot_ctx_file="${1:?boot_ctx_file required}"
+  local local_state_file="${2:?local_state_file required}"
+  local cloud_state_file="${3:?cloud_state_file required}"
+  local factory_verified="${4:-false}"
+  local serial="${5:-}"
+  local isolation_confirmed="${6:-false}"
+  local compose_file="${7:-/opt/olg/docker-compose.yml}"
+  local factory_dir="${8:-/etc/olg/factory}"
+  local device_certs_dir="${9:-/etc/olg/device-certs}"
+  local config_file="${10:-/usr/share/olg/pki2/config.json}"
+
+  local now_ts boot_id=""
+  now_ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  if [ -r /proc/sys/kernel/random/boot_id ]; then
+    boot_id=$(tr -d '[:space:]' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+  fi
+  [ -z "$boot_id" ] && boot_id="boot-$(date +%s)-$$"
+
+  mkdir -p "$(dirname "$boot_ctx_file")" "$(dirname "$local_state_file")" "$(dirname "$cloud_state_file")"
+
+  jq -n \
+    --arg state "READY" \
+    --arg vyos "reachable" \
+    --arg nats "ready" \
+    --arg updated_at "$now_ts" \
+    '{state: $state, vyos: $vyos, nats: $nats, updated_at: $updated_at}' > "${local_state_file}.tmp"
+  mv -f "${local_state_file}.tmp" "$local_state_file"
+
+  local fv_bool=false iso_bool=false
+  [ "$factory_verified" = "true" ] && fv_bool=true
+  [ "$isolation_confirmed" = "true" ] && iso_bool=true
+
+  jq -n \
+    --arg boot_id "$boot_id" \
+    --argjson factory_verified "$fv_bool" \
+    --arg serial "$serial" \
+    --argjson isolation_confirmed "$iso_bool" \
+    --arg compose_file "$compose_file" \
+    --arg factory_dir "$factory_dir" \
+    --arg device_certs_dir "$device_certs_dir" \
+    --arg host_config_path "$config_file" \
+    --arg local_state "READY" \
+    --arg updated_at "$now_ts" \
+    '{
+      boot_id: $boot_id,
+      factory_verified: $factory_verified,
+      serial: $serial,
+      isolation_confirmed: $isolation_confirmed,
+      compose_file: $compose_file,
+      factory_dir: $factory_dir,
+      device_certs_dir: $device_certs_dir,
+      host_config_path: $host_config_path,
+      local_state: $local_state,
+      updated_at: $updated_at
+    }' > "${boot_ctx_file}.tmp"
+  mv -f "${boot_ctx_file}.tmp" "$boot_ctx_file"
+
+  local init_cloud_state="ENROLLMENT_PENDING" init_err="" init_perm=false
+  if [ "$fv_bool" != "true" ]; then
+    init_cloud_state="ENROLLMENT_BLOCKED"
+    init_err="factory identity verification failed on current boot"
+    init_perm=true
+  elif [ "$iso_bool" != "true" ]; then
+    init_cloud_state="ISOLATION_FAILURE"
+    init_err="ucentral-client isolation not confirmed during startup"
+  fi
+  jq -n \
+    --arg state "$init_cloud_state" \
+    --arg serial "$serial" \
+    --arg last_error "$init_err" \
+    --argjson permanent "$init_perm" \
+    --arg updated_at "$now_ts" \
+    '{state: $state, serial: $serial, last_error: $last_error, permanent: $permanent, updated_at: $updated_at}' > "${cloud_state_file}.tmp"
+  mv -f "${cloud_state_file}.tmp" "$cloud_state_file"
 }
 
 # pki2_apply_ucentral_lifecycle <compose_file> <factory_verified>

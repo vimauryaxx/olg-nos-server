@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1055,5 +1056,249 @@ func TestLifecycleIdempotentUCentralReconciliation(t *testing.T) {
 	}
 	if rec := f.readCloudState(t); rec.State != CloudStateIsolationFailure {
 		t.Fatalf("expected ISOLATION_FAILURE state, got %+v", rec)
+	}
+}
+
+func TestLifecyclePersistsKeyAndCSRBeforeSubmittingESTRequest(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	pendingPath := filepath.Join(f.deviceDir, PendingEnrollFileName)
+
+	var seenCSRs [][]byte
+	var postCount atomic.Int32
+	ctx1, cancel1 := context.WithCancel(context.Background())
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/est/cacerts", func(w http.ResponseWriter, r *http.Request) {
+		der, _ := EncodePKCS7CertsOnly([]*x509.Certificate{f.intCA.Cert})
+		w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(der)))
+	})
+	mux.HandleFunc("/.well-known/est/simpleenroll", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seenCSRs = append(seenCSRs, body)
+		n := postCount.Add(1)
+		if n == 1 {
+			// Verify pending-enroll.json was ALREADY persisted on disk before the request was sent.
+			if _, statErr := os.Stat(pendingPath); statErr != nil {
+				t.Errorf("pending-enroll.json must exist before /simpleenroll is submitted: %v", statErr)
+			}
+			// Simulate worker termination after request submission but before response processing.
+			cancel1()
+			return
+		}
+		csrDER, _ := DecodeBase64Body(body)
+		csr, _ := x509.ParseCertificateRequest(csrDER)
+		opTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(900),
+			Subject:      pkix.Name{CommonName: f.serial, Organization: []string{"OpenLAN"}},
+			NotBefore:    f.now.Add(-time.Hour),
+			NotAfter:     f.now.AddDate(2, 0, 0),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		opDER, _ := x509.CreateCertificate(rand.Reader, opTmpl, f.intCA.Cert, csr.PublicKey, f.intCA.Key)
+		opCert, _ := x509.ParseCertificate(opDER)
+		p7, _ := EncodePKCS7CertsOnly([]*x509.Certificate{opCert})
+		w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(p7)))
+	})
+
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+	_ = os.WriteFile(f.cfgPath, []byte(`{"est_url":"`+srv.URL+`/.well-known/est","environment":"production"}`), 0o444)
+	srvPool := x509.NewCertPool()
+	srvPool.AddCert(srv.Certificate())
+
+	var ucentralStarts atomic.Int32
+	opts := LifecycleOptions{
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
+		CloudStatePath:     f.cloudPath,
+		RebootRequiredPath: f.rebootPath,
+		LifecycleLockPath:  f.lockPath,
+		AuthLockPath:       f.authLockPath,
+		HostEnvironment:    EnvProduction,
+		SkipEgressCheck:    true,
+		ExtraRootCAs:       srvPool,
+		ReadBootID:         testBootIDReader(),
+		Now:                func() time.Time { return f.now },
+		Sleep:              func(_ context.Context, d time.Duration) error { f.now = f.now.Add(d); return nil },
+		VerifyIsolation:    func(context.Context, string) error { return nil },
+		EnsureUCentralImg:  func(context.Context, string, string) error { return nil },
+		StartUCentral:      func(context.Context, string) error { ucentralStarts.Add(1); return nil },
+	}
+
+	// 1. Run with ctx1 cancelled mid-request: must fail without starting uCentral, leaving pending-enroll.json on disk.
+	_, _, _, err := RunLifecycleStep(ctx1, opts, 0)
+	if err == nil {
+		t.Fatal("expected error when worker terminated mid-request")
+	}
+	if postCount.Load() != 1 {
+		t.Fatalf("expected 1 POST before termination, got %d", postCount.Load())
+	}
+
+	// 2. Resume in a fresh worker: must reuse the exact same CSR and complete.
+	if err := RunLifecycle(context.Background(), opts); err != nil {
+		t.Fatalf("expected resumed worker to complete: %v", err)
+	}
+	if postCount.Load() != 2 || len(seenCSRs) != 2 || !bytes.Equal(seenCSRs[0], seenCSRs[1]) {
+		t.Fatalf("expected 2 POSTs with identical CSR after crash/restart, posts=%d len=%d", postCount.Load(), len(seenCSRs))
+	}
+	if ucentralStarts.Load() != 1 {
+		t.Fatalf("expected 1 ucentral start, got %d", ucentralStarts.Load())
+	}
+
+	// 3. If persistence fails (device-certs dir read-only), /simpleenroll must NOT be submitted.
+	f2 := newLifecycleFixture(t, true, true)
+	var postCountBlocked atomic.Int32
+	srvBlocked := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/cacerts") {
+			der, _ := EncodePKCS7CertsOnly([]*x509.Certificate{f2.intCA.Cert})
+			w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(der)))
+			return
+		}
+		postCountBlocked.Add(1)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+	defer srvBlocked.Close()
+	_ = os.WriteFile(f2.cfgPath, []byte(`{"est_url":"`+srvBlocked.URL+`/.well-known/est","environment":"production"}`), 0o444)
+	srvBlockedPool := x509.NewCertPool()
+	srvBlockedPool.AddCert(srvBlocked.Certificate())
+
+	_ = os.Chmod(f2.deviceDir, 0o555)
+	defer func() { _ = os.Chmod(f2.deviceDir, 0o755) }()
+
+	_, _, _, persistErr := RunLifecycleStep(context.Background(), LifecycleOptions{
+		BootContextPath:    f2.bootCtxPath,
+		LocalStatePath:     f2.localPath,
+		CloudStatePath:     f2.cloudPath,
+		RebootRequiredPath: f2.rebootPath,
+		LifecycleLockPath:  f2.lockPath,
+		AuthLockPath:       f2.authLockPath,
+		HostEnvironment:    EnvProduction,
+		SkipEgressCheck:    true,
+		ExtraRootCAs:       srvBlockedPool,
+		ReadBootID:         testBootIDReader(),
+		Now:                func() time.Time { return f2.now },
+		VerifyIsolation:    func(context.Context, string) error { return nil },
+	}, 0)
+	if persistErr == nil || !strings.Contains(persistErr.Error(), "persist pending key/CSR") {
+		t.Fatalf("expected pre-submit persistence error, got %v", persistErr)
+	}
+	if postCountBlocked.Load() != 0 {
+		t.Fatalf("expected 0 /simpleenroll POSTs when pre-submit persistence fails, got %d", postCountBlocked.Load())
+	}
+}
+
+func TestLifecycleHTTP202PersistenceFailureDoesNotPollEarly(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	var mu sync.Mutex
+	var csrs []string
+	var pollTimes []time.Time
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/cacerts") {
+			der, _ := EncodePKCS7CertsOnly([]*x509.Certificate{f.intCA.Cert})
+			w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(der)))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/simpleenroll") {
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			nowSnap := f.now
+			csrs = append(csrs, string(body))
+			pollTimes = append(pollTimes, nowSnap)
+			n := len(csrs)
+			mu.Unlock()
+			if n == 1 {
+				// Simulate deviceDir becoming read-only before saving the 202 NextPollAt.
+				_ = os.Chmod(f.deviceDir, 0o555)
+				w.Header().Set("Retry-After", "300")
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			csrDER, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(string(body)))
+			csr, err := x509.ParseCertificateRequest(csrDER)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			opTmpl := &x509.Certificate{
+				SerialNumber: big.NewInt(950),
+				Subject:      pkix.Name{CommonName: f.serial, Organization: []string{"OpenLAN"}},
+				NotBefore:    nowSnap.Add(-time.Hour),
+				NotAfter:     nowSnap.AddDate(2, 0, 0),
+				KeyUsage:     x509.KeyUsageDigitalSignature,
+				ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			}
+			opDER, err := x509.CreateCertificate(rand.Reader, opTmpl, f.intCA.Cert, csr.PublicKey, f.intCA.Key)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			issued, _ := x509.ParseCertificate(opDER)
+			der, _ := EncodePKCS7CertsOnly([]*x509.Certificate{issued})
+			w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(der)))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	defer func() { _ = os.Chmod(f.deviceDir, 0o755) }()
+
+	_ = os.WriteFile(f.cfgPath, []byte(`{"est_url":"`+srv.URL+`/.well-known/est","environment":"production"}`), 0o444)
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	t0 := f.now
+	err := RunLifecycle(context.Background(), LifecycleOptions{
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
+		CloudStatePath:     f.cloudPath,
+		RebootRequiredPath: f.rebootPath,
+		LifecycleLockPath:  f.lockPath,
+		AuthLockPath:       f.authLockPath,
+		HostEnvironment:    EnvProduction,
+		SkipEgressCheck:    true,
+		ExtraRootCAs:       pool,
+		ReadBootID:         testBootIDReader(),
+		InitialBackoff:     10 * time.Second,
+		MaxBackoff:         60 * time.Second,
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return f.now
+		},
+		Sleep: func(_ context.Context, d time.Duration) error {
+			mu.Lock()
+			f.now = f.now.Add(d)
+			elapsed := f.now.Sub(t0)
+			mu.Unlock()
+			// Restore write permission after 70s (several failed persistence retries at +10s, +30s, +70s).
+			if elapsed >= 70*time.Second {
+				_ = os.Chmod(f.deviceDir, 0o755)
+			}
+			return nil
+		},
+		VerifyIsolation: func(context.Context, string) error { return nil },
+		StartUCentral:   func(context.Context, string) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("RunLifecycle failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(csrs) != 2 {
+		t.Fatalf("expected exactly 2 /simpleenroll POSTs (0 premature polls during persistence backoff), got %d", len(csrs))
+	}
+	if csrs[0] != csrs[1] {
+		t.Fatalf("expected identical CSR across persistence recovery and Retry-After wait")
+	}
+	if pollTimes[1].Sub(pollTimes[0]) < 300*time.Second {
+		t.Fatalf("polled early at %v (expected >= 300s after %v)", pollTimes[1], pollTimes[0])
 	}
 }

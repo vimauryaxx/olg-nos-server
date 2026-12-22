@@ -82,6 +82,7 @@ type CloudStateRecord struct {
 	Serial            string `json:"serial,omitempty"`
 	LastError         string `json:"last_error,omitempty"`
 	NextRetry         string `json:"next_retry,omitempty"`
+	RetryAfterAt      string `json:"retry_after_at,omitempty"`
 	Attempt           int    `json:"attempt,omitempty"`
 	PendingCSR        bool   `json:"pending_csr,omitempty"`
 	Permanent         bool   `json:"permanent,omitempty"`
@@ -258,12 +259,13 @@ func RunLifecycle(ctx context.Context, opts LifecycleOptions) error {
 	opts = opts.withDefaults()
 	failureAttempt := 0
 	steps := 0
+	var pendingFallback *PendingEnrollState
 
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		done, wait, nextAttempt, err := runLifecycleStep(ctx, opts, failureAttempt)
+		done, wait, nextAttempt, err := runLifecycleStep(ctx, opts, failureAttempt, &pendingFallback)
 		failureAttempt = nextAttempt
 		steps++
 		if done {
@@ -282,10 +284,10 @@ func RunLifecycle(ctx context.Context, opts LifecycleOptions) error {
 
 // RunLifecycleStep executes a single iteration of the PKI lifecycle state machine.
 func RunLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt int) (bool, time.Duration, int, error) {
-	return runLifecycleStep(ctx, opts.withDefaults(), failureAttempt)
+	return runLifecycleStep(ctx, opts.withDefaults(), failureAttempt, nil)
 }
 
-func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt int) (bool, time.Duration, int, error) {
+func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt int, pendingFallback **PendingEnrollState) (bool, time.Duration, int, error) {
 	unlock, err := acquireFileLock(opts.LifecycleLockPath)
 	if err != nil {
 		return false, opts.InitialBackoff, failureAttempt + 1, err
@@ -427,9 +429,58 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 		})
 		return false, backoff, failureAttempt + 1, loadErr
 	}
+	if pendingFallback != nil && *pendingFallback != nil {
+		if (*pendingFallback).Serial != bootCtx.Serial {
+			*pendingFallback = nil
+		} else {
+			curNow := opts.Now().UTC()
+			if saveErr := savePendingEnrollState(pendingPath, *pendingFallback); saveErr != nil {
+				backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
+				nextRetry := (*pendingFallback).NextPollAt
+				if nextRetry == "" {
+					nextRetry = curNow.Add(backoff).Format(time.RFC3339)
+				}
+				_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+					State:        CloudStateEnrollmentPending,
+					Serial:       bootCtx.Serial,
+					LastError:    fmt.Sprintf("persist pending enrollment state %q: %v", pendingPath, saveErr),
+					NextRetry:    nextRetry,
+					RetryAfterAt: (*pendingFallback).NextPollAt,
+					Attempt:      failureAttempt + 1,
+					PendingCSR:   true,
+					UpdatedAt:    curNow.Format(time.RFC3339),
+				})
+				return false, backoff, failureAttempt + 1, saveErr
+			}
+			pending = *pendingFallback
+			*pendingFallback = nil
+		}
+	}
 	if pending != nil && pending.Serial != bootCtx.Serial {
 		_ = os.Remove(pendingPath)
 		pending = nil
+	}
+	if pending != nil && pending.NextPollAt == "" && opts.CloudStatePath != "" {
+		if statusReport, stErr := LoadStatusReport(opts.LocalStatePath, opts.CloudStatePath); stErr == nil && statusReport != nil && statusReport.CloudState.PendingCSR && statusReport.CloudState.RetryAfterAt != "" {
+			if _, parseErr := time.Parse(time.RFC3339, statusReport.CloudState.RetryAfterAt); parseErr == nil {
+				pending.NextPollAt = statusReport.CloudState.RetryAfterAt
+				if saveErr := savePendingEnrollState(pendingPath, pending); saveErr != nil {
+					curNow := opts.Now().UTC()
+					backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
+					_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+						State:        CloudStateEnrollmentPending,
+						Serial:       bootCtx.Serial,
+						LastError:    fmt.Sprintf("persist pending enrollment state %q: %v", pendingPath, saveErr),
+						NextRetry:    pending.NextPollAt,
+						RetryAfterAt: pending.NextPollAt,
+						Attempt:      failureAttempt + 1,
+						PendingCSR:   true,
+						UpdatedAt:    curNow.Format(time.RFC3339),
+					})
+					return false, backoff, failureAttempt + 1, saveErr
+				}
+			}
+		}
 	}
 	if pending != nil && pending.NextPollAt != "" {
 		if nextPoll, parseErr := time.Parse(time.RFC3339, pending.NextPollAt); parseErr == nil {
@@ -494,27 +545,32 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 			if nextPending != nil {
 				nextPending.NextPollAt = deadline.Format(time.RFC3339)
 				if saveErr := savePendingEnrollState(pendingPath, nextPending); saveErr != nil {
+					if pendingFallback != nil {
+						*pendingFallback = nextPending
+					}
 					backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
 					_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-						State:      CloudStateEnrollmentPending,
-						Serial:     bootCtx.Serial,
-						LastError:  fmt.Sprintf("persist pending enrollment state %q: %v", pendingPath, saveErr),
-						NextRetry:  curNow.Add(backoff).Format(time.RFC3339),
-						Attempt:    failureAttempt + 1,
-						PendingCSR: true,
-						UpdatedAt:  curNow.Format(time.RFC3339),
+						State:        CloudStateEnrollmentPending,
+						Serial:       bootCtx.Serial,
+						LastError:    fmt.Sprintf("persist pending enrollment state %q: %v", pendingPath, saveErr),
+						NextRetry:    deadline.Format(time.RFC3339),
+						RetryAfterAt: deadline.Format(time.RFC3339),
+						Attempt:      failureAttempt + 1,
+						PendingCSR:   true,
+						UpdatedAt:    curNow.Format(time.RFC3339),
 					})
 					return false, backoff, failureAttempt + 1, saveErr
 				}
 			}
 			_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-				State:      CloudStateEnrollmentPending,
-				Serial:     bootCtx.Serial,
-				LastError:  pendingErr.Error(),
-				NextRetry:  deadline.Format(time.RFC3339),
-				Attempt:    pendingAttempt(nextPending),
-				PendingCSR: true,
-				UpdatedAt:  curNow.Format(time.RFC3339),
+				State:        CloudStateEnrollmentPending,
+				Serial:       bootCtx.Serial,
+				LastError:    pendingErr.Error(),
+				NextRetry:    deadline.Format(time.RFC3339),
+				RetryAfterAt: deadline.Format(time.RFC3339),
+				Attempt:      pendingAttempt(nextPending),
+				PendingCSR:   true,
+				UpdatedAt:    curNow.Format(time.RFC3339),
 			})
 			return false, wait, 0, nil
 		}
@@ -776,6 +832,13 @@ func runDurableEnrollStep(
 			Attempt:       1,
 			CreatedAt:     opts.Now().UTC().Format(time.RFC3339),
 		}
+	}
+
+	// Persist the generated private key and CSR BEFORE submitting /simpleenroll so a
+	// crash or termination mid-request can still resume with the exact same key and CSR.
+	pendingPath := filepath.Join(opts.DeviceCertsDir, PendingEnrollFileName)
+	if saveErr := savePendingEnrollState(pendingPath, nextPending); saveErr != nil {
+		return nil, pending, fmt.Errorf("est: persist pending key/CSR before submit %q: %w", pendingPath, saveErr)
 	}
 
 	issuedCerts, err := postESTEnrollOnce(ctx, baseURL+"/simpleenroll", csrB64, httpClient, opts)

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,22 +26,31 @@ const (
 	DefaultCloudStatePath     = "/run/olg/cloud-state.json"
 	DefaultRebootRequiredPath = "/run/olg/reboot-required"
 	DefaultLifecycleLockPath  = "/run/olg/pki2-lifecycle.lock"
+	DefaultAuthLockPath       = "/run/olg/pki2-auth.lock"
+	DefaultUCentralAuthPath   = "/run/olg/ucentral-auth.json"
 	DefaultComposeFilePath    = "/opt/olg/docker-compose.yml"
+	DefaultDockerCacheDir     = "/opt/olg/docker-cache"
+	DefaultUCentralImage      = "ucentral-client:latest"
 	PendingEnrollFileName     = "pending-enroll.json"
 )
 
 const (
-	CloudStateReady             = "CLOUD_READY"
 	CloudStateEnrollmentPending = "ENROLLMENT_PENDING"
-	CloudStateIsolationFailure  = "ISOLATION_FAILURE"
 	CloudStateEnrollmentBlocked = "ENROLLMENT_BLOCKED"
+	CloudStateIsolationFailure  = "ISOLATION_FAILURE"
+	CloudStateCredentialsReady  = "CREDENTIALS_READY"
+	CloudStateUCentralStarted   = "UCENTRAL_STARTED"
+
+	ConnectivityUnknown = "UNKNOWN"
 )
 
 var errPermanentValidation = errors.New("pki2: issued operational certificate failed validation")
+var errAuthorizationRevoked = errors.New("lifecycle: orchestrator authorization revoked or superseded")
 
 // BootPKI2Context is written by startup_node.sh once local readiness is achieved.
 type BootPKI2Context struct {
 	BootID             string `json:"boot_id"`
+	ExecutionID        string `json:"execution_id"`
 	FactoryVerified    bool   `json:"factory_verified"`
 	Serial             string `json:"serial"`
 	IsolationConfirmed bool   `json:"isolation_confirmed"`
@@ -48,6 +59,8 @@ type BootPKI2Context struct {
 	DeviceCertsDir     string `json:"device_certs_dir"`
 	HostConfigPath     string `json:"host_config_path"`
 	OperationalCAPath  string `json:"operational_ca_path,omitempty"`
+	DockerCacheDir     string `json:"docker_cache_dir,omitempty"`
+	UCentralImage      string `json:"ucentral_image,omitempty"`
 	LocalState         string `json:"local_state"`
 	UpdatedAt          string `json:"updated_at"`
 }
@@ -62,20 +75,43 @@ type LocalStateRecord struct {
 
 // CloudStateRecord captures cloud onboarding state independently of local readiness.
 type CloudStateRecord struct {
-	State      string `json:"state"`
-	Serial     string `json:"serial,omitempty"`
-	LastError  string `json:"last_error,omitempty"`
-	NextRetry  string `json:"next_retry,omitempty"`
-	Attempt    int    `json:"attempt,omitempty"`
-	PendingCSR bool   `json:"pending_csr,omitempty"`
-	Permanent  bool   `json:"permanent,omitempty"`
-	UpdatedAt  string `json:"updated_at"`
+	State             string `json:"state"`
+	CredentialsState  string `json:"credentials_state,omitempty"`
+	ContainerState    string `json:"container_state,omitempty"`
+	ConnectivityState string `json:"connectivity_state,omitempty"`
+	Serial            string `json:"serial,omitempty"`
+	LastError         string `json:"last_error,omitempty"`
+	NextRetry         string `json:"next_retry,omitempty"`
+	Attempt           int    `json:"attempt,omitempty"`
+	PendingCSR        bool   `json:"pending_csr,omitempty"`
+	Permanent         bool   `json:"permanent,omitempty"`
+	UpdatedAt         string `json:"updated_at"`
 }
 
 // StatusReport combines local and cloud diagnostics for `pki2_client --mode status`.
 type StatusReport struct {
 	LocalState LocalStateRecord `json:"local"`
 	CloudState CloudStateRecord `json:"cloud"`
+}
+
+// UCentralContainerState describes the observed runtime state of ucentral-client.
+type UCentralContainerState struct {
+	Running     bool   `json:"running"`
+	ContainerID string `json:"container_id,omitempty"`
+	Image       string `json:"image,omitempty"`
+}
+
+// UCentralAuthRecord binds an active ucentral-client container to the verified boot,
+// orchestrator execution, serial, image, and active operational credential fingerprint.
+type UCentralAuthRecord struct {
+	BootID                string `json:"boot_id"`
+	ExecutionID           string `json:"execution_id"`
+	Serial                string `json:"serial"`
+	CredentialFingerprint string `json:"credential_fingerprint"`
+	CredentialGeneration  string `json:"credential_generation,omitempty"`
+	Image                 string `json:"image"`
+	ContainerID           string `json:"container_id,omitempty"`
+	UpdatedAt             string `json:"updated_at"`
 }
 
 // PendingEnrollState persists an in-progress HTTP 202 enrollment so the exact same
@@ -97,6 +133,8 @@ type LifecycleOptions struct {
 	LocalStatePath     string
 	RebootRequiredPath string
 	LifecycleLockPath  string
+	AuthLockPath       string
+	UCentralAuthPath   string
 
 	ESTURL            string
 	HostConfigPath    string
@@ -104,11 +142,14 @@ type LifecycleOptions struct {
 	DeviceCertsDir    string
 	OperationalCAPath string
 	ComposeFile       string
+	DockerCacheDir    string
+	UCentralImage     string
 	HostEnvironment   Environment
 
 	InitialBackoff    time.Duration
 	MaxBackoff        time.Duration
 	DockerCmdTimeout  time.Duration
+	ImageLoadTimeout  time.Duration
 	IsolationMaxWait  time.Duration
 	MaxSteps          int // optional test bound; 0 means run until CLOUD_READY or ENROLLMENT_BLOCKED
 	SkipEgressCheck   bool
@@ -117,7 +158,10 @@ type LifecycleOptions struct {
 	DNSResolver       func(ctx context.Context, host string) ([]string, error)
 	Now               func() time.Time
 	Sleep             func(context.Context, time.Duration) error
+	ReadBootID        func() (string, error)
 	VerifyIsolation   func(ctx context.Context, composeFile string) error
+	InspectUCentral   func(ctx context.Context, composeFile string) (*UCentralContainerState, error)
+	EnsureUCentralImg func(ctx context.Context, image, cacheDir string) error
 	StartUCentral     func(ctx context.Context, composeFile string) error
 	VerifyOperational func(opts OperationalVerificationOptions) (*OperationalVerificationResult, error)
 	EnrollStep        func(ctx context.Context, opts ESTClientOptions, pending *PendingEnrollState) (*ESTEnrollmentResult, *PendingEnrollState, error)
@@ -139,6 +183,12 @@ func (o LifecycleOptions) withDefaults() LifecycleOptions {
 	if strings.TrimSpace(o.LifecycleLockPath) == "" {
 		o.LifecycleLockPath = DefaultLifecycleLockPath
 	}
+	if strings.TrimSpace(o.AuthLockPath) == "" {
+		o.AuthLockPath = DefaultAuthLockPath
+	}
+	if strings.TrimSpace(o.UCentralAuthPath) == "" {
+		o.UCentralAuthPath = DefaultUCentralAuthPath
+	}
 	if o.InitialBackoff <= 0 {
 		o.InitialBackoff = 10 * time.Second
 	}
@@ -147,6 +197,9 @@ func (o LifecycleOptions) withDefaults() LifecycleOptions {
 	}
 	if o.DockerCmdTimeout <= 0 {
 		o.DockerCmdTimeout = 5 * time.Second
+	}
+	if o.ImageLoadTimeout <= 0 {
+		o.ImageLoadTimeout = 30 * time.Second
 	}
 	if o.IsolationMaxWait <= 0 {
 		o.IsolationMaxWait = 15 * time.Second
@@ -157,9 +210,35 @@ func (o LifecycleOptions) withDefaults() LifecycleOptions {
 	if o.Sleep == nil {
 		o.Sleep = sleepWithContext
 	}
+	if o.ReadBootID == nil {
+		o.ReadBootID = func() (string, error) {
+			data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+			if err != nil {
+				return "", err
+			}
+			return strings.TrimSpace(string(data)), nil
+		}
+	}
 	if o.VerifyIsolation == nil {
 		o.VerifyIsolation = func(ctx context.Context, composeFile string) error {
 			return verifyDockerIsolation(ctx, composeFile, o.DockerCmdTimeout, o.IsolationMaxWait, o.Now, o.Sleep)
+		}
+	}
+	if o.InspectUCentral == nil {
+		if o.StartUCentral != nil {
+			// Unit tests that mock StartUCentral without InspectUCentral assume container is stopped.
+			o.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+				return &UCentralContainerState{Running: false}, nil
+			}
+		} else {
+			o.InspectUCentral = func(ctx context.Context, composeFile string) (*UCentralContainerState, error) {
+				return inspectDockerUCentral(ctx, composeFile, o.DockerCmdTimeout)
+			}
+		}
+	}
+	if o.EnsureUCentralImg == nil {
+		o.EnsureUCentralImg = func(ctx context.Context, image, cacheDir string) error {
+			return ensureDockerUCentralImage(ctx, image, cacheDir, o.DockerCmdTimeout, o.ImageLoadTimeout)
 		}
 	}
 	if o.StartUCentral == nil {
@@ -169,13 +248,6 @@ func (o LifecycleOptions) withDefaults() LifecycleOptions {
 	}
 	if o.VerifyOperational == nil {
 		o.VerifyOperational = VerifyOperationalCredentials
-	}
-	if o.EnrollStep == nil {
-		o.EnrollStep = func(ctx context.Context, estOpts ESTClientOptions, pending *PendingEnrollState) (*ESTEnrollmentResult, *PendingEnrollState, error) {
-			return runDurableEnrollStep(ctx, estOpts, pending, func() bool {
-				return isResetActive(o.RebootRequiredPath) || ctx.Err() != nil
-			})
-		}
 	}
 	return o
 }
@@ -221,28 +293,33 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 	defer unlock()
 
 	now := opts.Now()
-	if isResetActive(opts.RebootRequiredPath) {
+	bootCtx, authPending, err := validateCurrentAuthorization(ctx, opts, "")
+	if err != nil {
+		if authPending {
+			backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
+			_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+				State:     CloudStateEnrollmentPending,
+				LastError: err.Error(),
+				NextRetry: now.Add(backoff).Format(time.RFC3339),
+				Attempt:   failureAttempt + 1,
+				UpdatedAt: now.Format(time.RFC3339),
+			})
+			return false, backoff, failureAttempt + 1, err
+		}
+		var serial string
+		if bootCtx != nil {
+			serial = bootCtx.Serial
+		}
 		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
 			State:     CloudStateEnrollmentBlocked,
-			LastError: "appliance reset in progress (reboot required)",
+			Serial:    serial,
+			LastError: err.Error(),
 			Permanent: true,
 			UpdatedAt: now.Format(time.RFC3339),
 		})
-		return true, 0, failureAttempt, errors.New("lifecycle: reset in progress; aborting cloud onboarding")
+		return true, 0, failureAttempt, err
 	}
-
-	bootCtx, err := loadBootPKI2Context(opts.BootContextPath)
-	if err != nil {
-		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
-		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-			State:     CloudStateEnrollmentPending,
-			LastError: err.Error(),
-			NextRetry: now.Add(backoff).Format(time.RFC3339),
-			Attempt:   failureAttempt + 1,
-			UpdatedAt: now.Format(time.RFC3339),
-		})
-		return false, backoff, failureAttempt + 1, err
-	}
+	expectedExecID := bootCtx.ExecutionID
 
 	// Merge boot context defaults with explicit CLI/option overrides.
 	factoryDir := firstNonEmpty(opts.FactoryDir, bootCtx.FactoryDir, DefaultFactoryDir)
@@ -250,78 +327,126 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 	hostCfgPath := firstNonEmpty(opts.HostConfigPath, bootCtx.HostConfigPath, DefaultRuntimeConfigPath)
 	opCAPath := firstNonEmpty(opts.OperationalCAPath, bootCtx.OperationalCAPath)
 	composeFile := firstNonEmpty(opts.ComposeFile, bootCtx.ComposeFile, DefaultComposeFilePath)
+	dockerCacheDir := firstNonEmpty(opts.DockerCacheDir, bootCtx.DockerCacheDir, DefaultDockerCacheDir)
+	ucentralImage := firstNonEmpty(opts.UCentralImage, bootCtx.UCentralImage, DefaultUCentralImage)
 
-	if !bootCtx.FactoryVerified {
-		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-			State:     CloudStateEnrollmentBlocked,
-			Serial:    bootCtx.Serial,
-			LastError: "factory identity verification failed on current boot",
-			Permanent: true,
-			UpdatedAt: now.Format(time.RFC3339),
-		})
-		return true, 0, failureAttempt, errors.New("lifecycle: factory identity not verified; cloud onboarding blocked")
-	}
-
-	// F25: Always confirm cloud isolation before touching EST or uCentral.
-	if err := opts.VerifyIsolation(ctx, composeFile); err != nil {
+	// Option B: Inspect actual ucentral-client container state before touching it.
+	containerState, inspectErr := opts.InspectUCentral(ctx, composeFile)
+	if inspectErr != nil {
 		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
 		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
 			State:     CloudStateIsolationFailure,
 			Serial:    bootCtx.Serial,
-			LastError: err.Error(),
+			LastError: fmt.Sprintf("ISOLATION_FAILURE: inspect ucentral-client: %v", inspectErr),
 			NextRetry: now.Add(backoff).Format(time.RFC3339),
 			Attempt:   failureAttempt + 1,
 			UpdatedAt: now.Format(time.RFC3339),
 		})
-		return false, backoff, failureAttempt + 1, err
+		return false, backoff, failureAttempt + 1, inspectErr
 	}
 
-	// F52 #4: Reuse valid existing operational credentials (and consumer paths) without contacting EST.
-	if err := verifyInstalledOperationalAndConsumerPaths(opts, factoryDir, deviceDir, opCAPath, now); err == nil {
-		_ = os.Remove(filepath.Join(deviceDir, PendingEnrollFileName))
-		if isResetActive(opts.RebootRequiredPath) || ctx.Err() != nil {
-			return true, 0, failureAttempt, errors.New("lifecycle: reset or cancellation before starting ucentral-client")
+	credsValid := verifyInstalledOperationalAndConsumerPaths(opts, factoryDir, deviceDir, opCAPath, bootCtx.Serial, now) == nil
+	if containerState != nil && containerState.Running {
+		// Container is already running: preserve it ONLY if runtime auth + credentials + image match.
+		authRec, authErr := loadUCentralAuthRecord(opts.UCentralAuthPath)
+		curFP, curGen := computeOperationalFingerprint(deviceDir)
+		if credsValid && authErr == nil &&
+			authRec.BootID == bootCtx.BootID &&
+			authRec.ExecutionID == expectedExecID &&
+			authRec.Serial == bootCtx.Serial &&
+			authRec.ContainerID == containerState.ContainerID &&
+			(authRec.Image == "" || containerState.Image == "" || authRec.Image == containerState.Image) &&
+			(authRec.Image == "" || authRec.Image == ucentralImage) &&
+			authRec.CredentialFingerprint == curFP &&
+			authRec.CredentialGeneration == curGen {
+			_ = os.Remove(filepath.Join(deviceDir, PendingEnrollFileName))
+			_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+				State:             CloudStateUCentralStarted,
+				CredentialsState:  CloudStateCredentialsReady,
+				ContainerState:    CloudStateUCentralStarted,
+				ConnectivityState: ConnectivityUnknown,
+				Serial:            bootCtx.Serial,
+				UpdatedAt:         now.Format(time.RFC3339),
+			})
+			return true, 0, 0, nil
 		}
-		if err := opts.StartUCentral(ctx, composeFile); err != nil {
+
+		// Unrecognized, stale-auth, or credential-changed running container: stop and confirm isolation first.
+		_ = os.Remove(opts.UCentralAuthPath)
+		if err := opts.VerifyIsolation(ctx, composeFile); err != nil {
 			backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
 			_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-				State:     CloudStateEnrollmentPending,
+				State:     CloudStateIsolationFailure,
 				Serial:    bootCtx.Serial,
-				LastError: fmt.Sprintf("start ucentral-client: %v", err),
+				LastError: err.Error(),
 				NextRetry: now.Add(backoff).Format(time.RFC3339),
 				Attempt:   failureAttempt + 1,
 				UpdatedAt: now.Format(time.RFC3339),
 			})
 			return false, backoff, failureAttempt + 1, err
 		}
-		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-			State:     CloudStateReady,
-			Serial:    bootCtx.Serial,
-			UpdatedAt: now.Format(time.RFC3339),
-		})
-		return true, 0, 0, nil
+	} else {
+		_ = os.Remove(opts.UCentralAuthPath)
+		// If startup_node.sh reported unconfirmed isolation, still confirm isolation before proceeding.
+		if !bootCtx.IsolationConfirmed {
+			if err := opts.VerifyIsolation(ctx, composeFile); err != nil {
+				backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
+				_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+					State:     CloudStateIsolationFailure,
+					Serial:    bootCtx.Serial,
+					LastError: err.Error(),
+					NextRetry: now.Add(backoff).Format(time.RFC3339),
+					Attempt:   failureAttempt + 1,
+					UpdatedAt: now.Format(time.RFC3339),
+				})
+				return false, backoff, failureAttempt + 1, err
+			}
+		}
+	}
+
+	// F52 #4: Reuse valid existing operational credentials (and consumer paths) without contacting EST.
+	if credsValid {
+		_ = os.Remove(filepath.Join(deviceDir, PendingEnrollFileName))
+		return activateAuthorizedUCentral(ctx, opts, bootCtx, expectedExecID, composeFile, deviceDir, dockerCacheDir, ucentralImage, failureAttempt)
 	}
 
 	// Load durable HTTP 202 pending state (if any) so we preserve the same CSR & Retry-After.
+	// Fail closed on read/parse errors rather than silently issuing a replacement CSR.
 	pendingPath := filepath.Join(deviceDir, PendingEnrollFileName)
-	pending, _ := loadPendingEnrollState(pendingPath)
+	pending, loadErr := loadPendingEnrollState(pendingPath)
+	if loadErr != nil && !os.IsNotExist(loadErr) {
+		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
+		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+			State:      CloudStateEnrollmentPending,
+			Serial:     bootCtx.Serial,
+			LastError:  fmt.Sprintf("read pending enrollment state %q: %v", pendingPath, loadErr),
+			NextRetry:  now.Add(backoff).UTC().Format(time.RFC3339),
+			Attempt:    failureAttempt + 1,
+			PendingCSR: true,
+			UpdatedAt:  now.Format(time.RFC3339),
+		})
+		return false, backoff, failureAttempt + 1, loadErr
+	}
 	if pending != nil && pending.Serial != bootCtx.Serial {
 		_ = os.Remove(pendingPath)
 		pending = nil
 	}
 	if pending != nil && pending.NextPollAt != "" {
-		if nextPoll, parseErr := time.Parse(time.RFC3339, pending.NextPollAt); parseErr == nil && now.Before(nextPoll) {
-			wait := nextPoll.Sub(now)
-			_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-				State:      CloudStateEnrollmentPending,
-				Serial:     bootCtx.Serial,
-				LastError:  "EST HTTP 202 pending Retry-After",
-				NextRetry:  nextPoll.UTC().Format(time.RFC3339),
-				Attempt:    pending.Attempt,
-				PendingCSR: true,
-				UpdatedAt:  now.Format(time.RFC3339),
-			})
-			return false, wait, failureAttempt, nil
+		if nextPoll, parseErr := time.Parse(time.RFC3339, pending.NextPollAt); parseErr == nil {
+			curNow := opts.Now().UTC()
+			if curNow.Before(nextPoll) {
+				wait := nextPoll.Sub(curNow)
+				_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+					State:      CloudStateEnrollmentPending,
+					Serial:     bootCtx.Serial,
+					LastError:  "EST HTTP 202 pending Retry-After",
+					NextRetry:  nextPoll.UTC().Format(time.RFC3339),
+					Attempt:    pending.Attempt,
+					PendingCSR: true,
+					UpdatedAt:  curNow.Format(time.RFC3339),
+				})
+				return false, wait, failureAttempt, nil
+			}
 		}
 	}
 
@@ -340,24 +465,58 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 		Sleep:             opts.Sleep,
 	}
 
-	_, nextPending, err := opts.EnrollStep(ctx, estOpts, pending)
+	var nextPending *PendingEnrollState
+	if opts.EnrollStep != nil {
+		_, nextPending, err = opts.EnrollStep(ctx, estOpts, pending)
+	} else {
+		_, nextPending, err = runDurableEnrollStep(ctx, estOpts, pending, func(installFn func() error) error {
+			return withAuthLock(opts.AuthLockPath, 5*time.Second, func() error {
+				if _, _, aErr := validateCurrentAuthorization(ctx, opts, expectedExecID); aErr != nil {
+					return fmt.Errorf("%w: %v", errAuthorizationRevoked, aErr)
+				}
+				return installFn()
+			})
+		})
+	}
 	if err != nil {
 		var pendingErr *ESTPendingError
 		if errors.As(err, &pendingErr) {
+			curNow := opts.Now().UTC()
+			deadline := pendingErr.NextPollAt
+			if deadline.IsZero() {
+				deadline = curNow.Add(pendingErr.RetryAfter)
+			}
+			deadline = deadline.UTC()
+			wait := deadline.Sub(curNow)
+			if wait < 0 {
+				wait = 0
+			}
 			if nextPending != nil {
-				nextPending.NextPollAt = now.Add(pendingErr.RetryAfter).UTC().Format(time.RFC3339)
-				_ = savePendingEnrollState(pendingPath, nextPending)
+				nextPending.NextPollAt = deadline.Format(time.RFC3339)
+				if saveErr := savePendingEnrollState(pendingPath, nextPending); saveErr != nil {
+					backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
+					_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+						State:      CloudStateEnrollmentPending,
+						Serial:     bootCtx.Serial,
+						LastError:  fmt.Sprintf("persist pending enrollment state %q: %v", pendingPath, saveErr),
+						NextRetry:  curNow.Add(backoff).Format(time.RFC3339),
+						Attempt:    failureAttempt + 1,
+						PendingCSR: true,
+						UpdatedAt:  curNow.Format(time.RFC3339),
+					})
+					return false, backoff, failureAttempt + 1, saveErr
+				}
 			}
 			_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
 				State:      CloudStateEnrollmentPending,
 				Serial:     bootCtx.Serial,
 				LastError:  pendingErr.Error(),
-				NextRetry:  now.Add(pendingErr.RetryAfter).UTC().Format(time.RFC3339),
+				NextRetry:  deadline.Format(time.RFC3339),
 				Attempt:    pendingAttempt(nextPending),
 				PendingCSR: true,
-				UpdatedAt:  now.Format(time.RFC3339),
+				UpdatedAt:  curNow.Format(time.RFC3339),
 			})
-			return false, pendingErr.RetryAfter, 0, nil
+			return false, wait, 0, nil
 		}
 
 		if IsPermanentESTError(err) {
@@ -373,35 +532,34 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 		}
 
 		// Transient error (WAN/DNS/503/timeout): preserve pending CSR if any and retry with backoff.
+		lastErrMsg := err.Error()
 		if nextPending != nil {
-			_ = savePendingEnrollState(pendingPath, nextPending)
+			if saveErr := savePendingEnrollState(pendingPath, nextPending); saveErr != nil {
+				lastErrMsg = fmt.Sprintf("%v (and failed to save pending state %q: %v)", err, pendingPath, saveErr)
+			}
 		}
+		curNow := opts.Now().UTC()
 		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
 		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
 			State:      CloudStateEnrollmentPending,
 			Serial:     bootCtx.Serial,
-			LastError:  err.Error(),
-			NextRetry:  now.Add(backoff).UTC().Format(time.RFC3339),
+			LastError:  lastErrMsg,
+			NextRetry:  curNow.Add(backoff).UTC().Format(time.RFC3339),
 			Attempt:    failureAttempt + 1,
 			PendingCSR: nextPending != nil,
-			UpdatedAt:  now.Format(time.RFC3339),
+			UpdatedAt:  curNow.Format(time.RFC3339),
 		})
 		return false, backoff, failureAttempt + 1, err
 	}
 
 	_ = os.Remove(pendingPath)
 
-	// Guard against reset/cancellation arriving while EST HTTP request was in flight.
-	if isResetActive(opts.RebootRequiredPath) || ctx.Err() != nil {
-		return true, 0, failureAttempt, errors.New("lifecycle: reset or cancellation after EST enrollment; refusing to start ucentral-client")
-	}
-	latestCtx, ctxErr := loadBootPKI2Context(opts.BootContextPath)
-	if ctxErr != nil || latestCtx.BootID != bootCtx.BootID || !latestCtx.FactoryVerified {
-		return true, 0, failureAttempt, errors.New("lifecycle: boot context changed or invalidated during EST enrollment")
+	if _, _, aErr := validateCurrentAuthorization(ctx, opts, expectedExecID); aErr != nil {
+		return true, 0, failureAttempt, fmt.Errorf("%w: %v", errAuthorizationRevoked, aErr)
 	}
 
 	// Revalidate the installed active credential set and consumer paths from disk before starting ucentral-client.
-	if err := verifyInstalledOperationalAndConsumerPaths(opts, factoryDir, deviceDir, opCAPath, opts.Now()); err != nil {
+	if err := verifyInstalledOperationalAndConsumerPaths(opts, factoryDir, deviceDir, opCAPath, bootCtx.Serial, opts.Now()); err != nil {
 		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
 			State:     CloudStateEnrollmentBlocked,
 			Serial:    bootCtx.Serial,
@@ -412,23 +570,83 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 		return true, 0, failureAttempt, fmt.Errorf("%w: %v", errPermanentValidation, err)
 	}
 
-	if err := opts.StartUCentral(ctx, composeFile); err != nil {
+	return activateAuthorizedUCentral(ctx, opts, bootCtx, expectedExecID, composeFile, deviceDir, dockerCacheDir, ucentralImage, failureAttempt)
+}
+
+func activateAuthorizedUCentral(
+	ctx context.Context,
+	opts LifecycleOptions,
+	bootCtx *BootPKI2Context,
+	expectedExecID, composeFile, deviceDir, dockerCacheDir, ucentralImage string,
+	failureAttempt int,
+) (bool, time.Duration, int, error) {
+	now := opts.Now().UTC()
+	if err := opts.EnsureUCentralImg(ctx, ucentralImage, dockerCacheDir); err != nil {
 		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
 		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-			State:     CloudStateEnrollmentPending,
-			Serial:    bootCtx.Serial,
-			LastError: fmt.Sprintf("start ucentral-client: %v", err),
-			NextRetry: now.Add(backoff).UTC().Format(time.RFC3339),
-			Attempt:   failureAttempt + 1,
-			UpdatedAt: now.Format(time.RFC3339),
+			State:             CloudStateCredentialsReady,
+			CredentialsState:  CloudStateCredentialsReady,
+			ContainerState:    "IMAGE_UNAVAILABLE",
+			ConnectivityState: ConnectivityUnknown,
+			Serial:            bootCtx.Serial,
+			LastError:         err.Error(),
+			NextRetry:         now.Add(backoff).Format(time.RFC3339),
+			Attempt:           failureAttempt + 1,
+			UpdatedAt:         now.Format(time.RFC3339),
 		})
 		return false, backoff, failureAttempt + 1, err
 	}
 
+	var authRevoked bool
+	startErr := withAuthLock(opts.AuthLockPath, 5*time.Second, func() error {
+		if _, _, aErr := validateCurrentAuthorization(ctx, opts, expectedExecID); aErr != nil {
+			authRevoked = true
+			return aErr
+		}
+		return opts.StartUCentral(ctx, composeFile)
+	})
+	if authRevoked {
+		return true, 0, failureAttempt, startErr
+	}
+	if startErr != nil {
+		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
+		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+			State:             CloudStateCredentialsReady,
+			CredentialsState:  CloudStateCredentialsReady,
+			ContainerState:    "START_FAILED",
+			ConnectivityState: ConnectivityUnknown,
+			Serial:            bootCtx.Serial,
+			LastError:         fmt.Sprintf("start ucentral-client: %v", startErr),
+			NextRetry:         now.Add(backoff).Format(time.RFC3339),
+			Attempt:           failureAttempt + 1,
+			UpdatedAt:         now.Format(time.RFC3339),
+		})
+		return false, backoff, failureAttempt + 1, startErr
+	}
+
+	var containerID string
+	if st, iErr := opts.InspectUCentral(ctx, composeFile); iErr == nil && st != nil && st.Running {
+		containerID = st.ContainerID
+	}
+	fp, gen := computeOperationalFingerprint(deviceDir)
+	_ = saveUCentralAuthRecord(opts.UCentralAuthPath, UCentralAuthRecord{
+		BootID:                bootCtx.BootID,
+		ExecutionID:           expectedExecID,
+		Serial:                bootCtx.Serial,
+		CredentialFingerprint: fp,
+		CredentialGeneration:  gen,
+		Image:                 ucentralImage,
+		ContainerID:           containerID,
+		UpdatedAt:             opts.Now().UTC().Format(time.RFC3339),
+	})
+
 	_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-		State:     CloudStateReady,
-		Serial:    bootCtx.Serial,
-		UpdatedAt: now.Format(time.RFC3339),
+		State:             CloudStateUCentralStarted,
+		CredentialsState:  CloudStateCredentialsReady,
+		ContainerState:    CloudStateUCentralStarted,
+		ConnectivityState: ConnectivityUnknown,
+		Serial:            bootCtx.Serial,
+		UpdatedAt:         opts.Now().UTC().Format(time.RFC3339),
 	})
 	return true, 0, 0, nil
 }
@@ -456,7 +674,7 @@ func runDurableEnrollStep(
 	ctx context.Context,
 	opts ESTClientOptions,
 	pending *PendingEnrollState,
-	aborted func() bool,
+	activateFn func(installFn func() error) error,
 ) (*ESTEnrollmentResult, *PendingEnrollState, error) {
 	opts = opts.withDefaults()
 
@@ -588,12 +806,17 @@ func runDurableEnrollStep(
 		return nil, nextPending, fmt.Errorf("%w: %v", errPermanentValidation, err)
 	}
 
-	if aborted != nil && aborted() {
-		return nil, nil, errors.New("lifecycle: aborted before installing operational credentials")
+	var opPEMPath, opCAPath, keyPEMPath string
+	installFn := func() error {
+		var instErr error
+		opPEMPath, opCAPath, keyPEMPath, instErr = installOperationalCredentials(opts.DeviceCertsDir, leaf, intermediates, opKeyPEM)
+		return instErr
 	}
-
-	opPEMPath, opCAPath, keyPEMPath, err := installOperationalCredentials(opts.DeviceCertsDir, leaf, intermediates, opKeyPEM)
-	if err != nil {
+	if activateFn != nil {
+		if err := activateFn(installFn); err != nil {
+			return nil, nil, err
+		}
+	} else if err := installFn(); err != nil {
 		return nil, nextPending, err
 	}
 
@@ -676,14 +899,141 @@ func verifyDockerIsolation(
 	return errors.New("ISOLATION_FAILURE: unable to confirm ucentral-client is stopped")
 }
 
+func ensureDockerUCentralImage(
+	ctx context.Context,
+	image, cacheDir string,
+	inspectTimeout, loadTimeout time.Duration,
+) error {
+	if strings.TrimSpace(image) == "" {
+		image = DefaultUCentralImage
+	}
+	inspectCtx, cancelInspect := context.WithTimeout(ctx, inspectTimeout)
+	err := exec.CommandContext(inspectCtx, "docker", "image", "inspect", image).Run()
+	cancelInspect()
+	if err == nil {
+		return nil
+	}
+
+	var loadErrs []string
+	if strings.TrimSpace(cacheDir) != "" {
+		entries, readErr := os.ReadDir(cacheDir)
+		if readErr == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tar") {
+					continue
+				}
+				nameLower := strings.ToLower(entry.Name())
+				if strings.Contains(nameLower, "nats") && !strings.Contains(nameLower, "ucentral") {
+					continue
+				}
+				tarPath := filepath.Join(cacheDir, entry.Name())
+				loadCtx, cancelLoad := context.WithTimeout(ctx, loadTimeout)
+				out, lErr := exec.CommandContext(loadCtx, "docker", "load", "-i", tarPath).CombinedOutput()
+				cancelLoad()
+				if lErr != nil {
+					loadErrs = append(loadErrs, fmt.Sprintf("%s: %v (%s)", entry.Name(), lErr, strings.TrimSpace(string(out))))
+				}
+			}
+		}
+	}
+
+	recheckCtx, cancelRecheck := context.WithTimeout(ctx, inspectTimeout)
+	recheckErr := exec.CommandContext(recheckCtx, "docker", "image", "inspect", image).Run()
+	cancelRecheck()
+	if recheckErr == nil {
+		return nil
+	}
+	if len(loadErrs) > 0 {
+		return fmt.Errorf("cloud image %q unavailable and offline load failed: %s", image, strings.Join(loadErrs, "; "))
+	}
+	return fmt.Errorf("cloud image %q missing from local Docker cache and %q", image, cacheDir)
+}
+
 func startDockerUCentral(ctx context.Context, composeFile string, cmdTimeout time.Duration) error {
 	cmdCtx, cancel := context.WithTimeout(ctx, cmdTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, "docker", "compose", "-f", composeFile, "up", "-d", "ucentral-client").CombinedOutput()
+	// Use --no-deps --no-recreate so starting or recovering ucentral-client never
+	// restarts or recreates the healthy local nats-server container (F55).
+	out, err := exec.CommandContext(cmdCtx, "docker", "compose", "-f", composeFile, "up", "-d", "--no-deps", "--no-recreate", "ucentral-client").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("docker compose up ucentral-client: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func inspectDockerUCentral(ctx context.Context, composeFile string, cmdTimeout time.Duration) (*UCentralContainerState, error) {
+	if strings.TrimSpace(composeFile) == "" {
+		return nil, errors.New("compose file path is empty")
+	}
+	if _, err := os.Stat(composeFile); err != nil {
+		return nil, fmt.Errorf("compose file %q unavailable: %w", composeFile, err)
+	}
+	psCtx, cancelPS := context.WithTimeout(ctx, cmdTimeout)
+	out, psErr := exec.CommandContext(psCtx, "docker", "compose", "-f", composeFile, "ps", "-q", "--status", "running", "ucentral-client").Output()
+	cancelPS()
+	if psErr != nil {
+		return nil, fmt.Errorf("docker compose ps failed: %w", psErr)
+	}
+	cid := strings.TrimSpace(string(out))
+	if cid == "" {
+		return &UCentralContainerState{Running: false}, nil
+	}
+	if idx := strings.IndexByte(cid, '\n'); idx >= 0 {
+		cid = strings.TrimSpace(cid[:idx])
+	}
+	inspCtx, cancelInsp := context.WithTimeout(ctx, cmdTimeout)
+	imgOut, inspErr := exec.CommandContext(inspCtx, "docker", "inspect", "--format", "{{.Config.Image}}", cid).Output()
+	cancelInsp()
+	img := ""
+	if inspErr == nil {
+		img = strings.TrimSpace(string(imgOut))
+	}
+	return &UCentralContainerState{
+		Running:     true,
+		ContainerID: cid,
+		Image:       img,
+	}, nil
+}
+
+func loadUCentralAuthRecord(path string) (*UCentralAuthRecord, error) {
+	data, err := readSafeRegularJSONFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var rec UCentralAuthRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func saveUCentralAuthRecord(path string, rec UCentralAuthRecord) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomicFile(path, append(data, '\n'), 0o600)
+}
+
+func computeOperationalFingerprint(deviceDir string) (string, string) {
+	h := sha256.New()
+	for _, name := range []string{"operational.pem", "operational.ca", "key.pem"} {
+		data, err := os.ReadFile(filepath.Join(deviceDir, name))
+		if err == nil {
+			h.Write([]byte(name))
+			h.Write([]byte{0})
+			h.Write(data)
+			h.Write([]byte{0})
+		}
+	}
+	gen, _ := os.Readlink(filepath.Join(deviceDir, "current"))
+	return hex.EncodeToString(h.Sum(nil)), gen
 }
 
 func acquireFileLock(lockPath string) (func(), error) {
@@ -790,17 +1140,21 @@ func firstNonEmpty(values ...string) string {
 
 func verifyInstalledOperationalAndConsumerPaths(
 	opts LifecycleOptions,
-	factoryDir, deviceDir, opCAPath string,
+	factoryDir, deviceDir, opCAPath, expectedSerial string,
 	now time.Time,
 ) error {
-	if _, err := opts.VerifyOperational(OperationalVerificationOptions{
+	res, err := opts.VerifyOperational(OperationalVerificationOptions{
 		FactoryDir:        factoryDir,
 		DeviceCertsDir:    deviceDir,
 		OperationalCAPath: opCAPath,
 		HostEnvironment:   opts.HostEnvironment,
 		Now:               now,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
+	}
+	if res != nil && expectedSerial != "" && res.Serial != expectedSerial {
+		return fmt.Errorf("operational certificate serial %q does not match authorized factory serial %q", res.Serial, expectedSerial)
 	}
 	for _, name := range []string{"cert.pem", "ca.pem", "key.pem"} {
 		p := filepath.Join(deviceDir, name)
@@ -813,4 +1167,103 @@ func verifyInstalledOperationalAndConsumerPaths(
 		}
 	}
 	return nil
+}
+
+func validateCurrentAuthorization(
+	ctx context.Context,
+	opts LifecycleOptions,
+	expectedExecutionID string,
+) (*BootPKI2Context, bool, error) {
+	if isResetActive(opts.RebootRequiredPath) {
+		return nil, false, errors.New("lifecycle: reset in progress (reboot required)")
+	}
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+
+	localData, err := readSafeRegularJSONFile(opts.LocalStatePath)
+	if err != nil {
+		return nil, os.IsNotExist(err), fmt.Errorf("lifecycle: read local state %q: %w", opts.LocalStatePath, err)
+	}
+	var localState LocalStateRecord
+	if err := json.Unmarshal(localData, &localState); err != nil {
+		return nil, false, fmt.Errorf("lifecycle: parse local state %q: %w", opts.LocalStatePath, err)
+	}
+	if strings.TrimSpace(localState.State) != "READY" {
+		// Orchestrator is still initializing; wait for it to publish READY.
+		return nil, expectedExecutionID == "", fmt.Errorf("lifecycle: local state is %q (expected READY)", localState.State)
+	}
+
+	ctxData, err := readSafeRegularJSONFile(opts.BootContextPath)
+	if err != nil {
+		return nil, os.IsNotExist(err) && expectedExecutionID == "", fmt.Errorf("lifecycle: read boot context %q: %w", opts.BootContextPath, err)
+	}
+	var bootCtx BootPKI2Context
+	if err := json.Unmarshal(ctxData, &bootCtx); err != nil {
+		return nil, false, fmt.Errorf("lifecycle: parse boot context %q: %w", opts.BootContextPath, err)
+	}
+	if strings.TrimSpace(bootCtx.LocalState) != "READY" {
+		return &bootCtx, false, fmt.Errorf("lifecycle: boot context local_state is %q (expected READY)", bootCtx.LocalState)
+	}
+	liveBootID, err := opts.ReadBootID()
+	if err != nil || strings.TrimSpace(liveBootID) == "" {
+		return &bootCtx, false, fmt.Errorf("lifecycle: unable to read live kernel boot_id: %v", err)
+	}
+	if strings.TrimSpace(bootCtx.BootID) != strings.TrimSpace(liveBootID) {
+		return &bootCtx, false, fmt.Errorf("lifecycle: boot_id mismatch (context=%q live=%q)", bootCtx.BootID, liveBootID)
+	}
+	if strings.TrimSpace(bootCtx.ExecutionID) == "" {
+		return &bootCtx, false, errors.New("lifecycle: boot context missing execution_id")
+	}
+	if expectedExecutionID != "" && bootCtx.ExecutionID != expectedExecutionID {
+		return &bootCtx, false, fmt.Errorf("lifecycle: execution_id superseded (expected=%q current=%q)", expectedExecutionID, bootCtx.ExecutionID)
+	}
+	if !bootCtx.FactoryVerified {
+		return &bootCtx, false, errors.New("lifecycle: factory identity not verified; cloud onboarding blocked")
+	}
+	normSerial, err := NormalizeSerial(bootCtx.Serial)
+	if err != nil {
+		return &bootCtx, false, fmt.Errorf("lifecycle: invalid authorized serial: %w", err)
+	}
+	bootCtx.Serial = normSerial
+	return &bootCtx, false, nil
+}
+
+func readSafeRegularJSONFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("non-regular file %q (mode=%v)", path, info.Mode())
+	}
+	if info.Mode().Perm()&0o002 != 0 {
+		return nil, fmt.Errorf("insecure world-writable permissions on %q (%o)", path, info.Mode().Perm())
+	}
+	return os.ReadFile(path)
+}
+
+func withAuthLock(lockPath string, timeout time.Duration, fn func() error) error {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("lifecycle: timed out acquiring auth lock %q: %w", lockPath, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
 }

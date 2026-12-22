@@ -467,16 +467,38 @@ if [ "$t_elapsed" -ge 10 ]; then
 fi
 
 HANDOFF_DIR="$TMP_DIR/handoff"
-pki2_write_local_handoff "$HANDOFF_DIR/boot.json" "$HANDOFF_DIR/local.json" "$HANDOFF_DIR/cloud.json" "true" "089798eeb450" "false" "$COMPOSE_FILE" "$FACTORY_MNT" "$OP_DIR" "$TMP_DIR/pki2.json"
+pki2_write_local_handoff "$HANDOFF_DIR/boot.json" "$HANDOFF_DIR/local.json" "$HANDOFF_DIR/cloud.json" "true" "089798eeb450" "false" "$COMPOSE_FILE" "$FACTORY_MNT" "$OP_DIR" "$TMP_DIR/pki2.json" "exec-test-1" "$HANDOFF_DIR/auth.lock"
 assert_eq "$(jq -r '.state' "$HANDOFF_DIR/local.json")" "READY" "local state must be READY even on isolation failure"
 assert_eq "$(jq -r '.state' "$HANDOFF_DIR/cloud.json")" "ISOLATION_FAILURE" "cloud state must record ISOLATION_FAILURE"
+assert_eq "$(jq -r '.execution_id' "$HANDOFF_DIR/boot.json")" "exec-test-1" "boot context must record execution_id"
+
+# Entry revocation must remove stale boot context and mark local state INITIALIZING.
+pki2_begin_orchestrator_execution "$HANDOFF_DIR/boot.json" "$HANDOFF_DIR/local.json" "$HANDOFF_DIR/cloud.json" "$HANDOFF_DIR/auth.lock"
+if [ -e "$HANDOFF_DIR/boot.json" ]; then
+  echo "FAIL: pki2_begin_orchestrator_execution must revoke stale boot context" >&2
+  exit 1
+fi
+assert_eq "$(jq -r '.state' "$HANDOFF_DIR/local.json")" "INITIALIZING" "local state must be INITIALIZING on orchestrator entry"
+
+# Re-publish READY handoff for status CLI test.
+pki2_write_local_handoff "$HANDOFF_DIR/boot.json" "$HANDOFF_DIR/local.json" "$HANDOFF_DIR/cloud.json" "true" "089798eeb450" "false" "$COMPOSE_FILE" "$FACTORY_MNT" "$OP_DIR" "$TMP_DIR/pki2.json" "exec-test-2" "$HANDOFF_DIR/auth.lock"
 status_json=$("$PKI2_BIN" --mode status --local-state "$HANDOFF_DIR/local.json" --cloud-state "$HANDOFF_DIR/cloud.json" --output json)
 assert_eq "$(jq -r '.local.state' <<< "$status_json")" "READY" "status CLI local state"
 assert_eq "$(jq -r '.cloud.state' <<< "$status_json")" "ISOLATION_FAILURE" "status CLI cloud state"
 
-pki2_write_local_handoff "$HANDOFF_DIR/boot.json" "$HANDOFF_DIR/local.json" "$HANDOFF_DIR/cloud.json" "false" "" "true" "$COMPOSE_FILE" "$FACTORY_MNT" "$OP_DIR" "$TMP_DIR/pki2.json"
+pki2_write_local_handoff "$HANDOFF_DIR/boot.json" "$HANDOFF_DIR/local.json" "$HANDOFF_DIR/cloud.json" "false" "" "true" "$COMPOSE_FILE" "$FACTORY_MNT" "$OP_DIR" "$TMP_DIR/pki2.json" "exec-test-3" "$HANDOFF_DIR/auth.lock"
 assert_eq "$(jq -r '.state' "$HANDOFF_DIR/local.json")" "READY" "local state must remain READY when factory identity fails"
 assert_eq "$(jq -r '.state' "$HANDOFF_DIR/cloud.json")" "ENROLLMENT_BLOCKED" "cloud state must record ENROLLMENT_BLOCKED on invalid factory identity"
+
+# 13. F55: startup_node.sh only requires nats:2.10-alpine (never ucentral-client:latest)
+if grep -q 'REQUIRED_IMAGES=.*ucentral-client' "$REPO_ROOT/scripts/startup_node.sh"; then
+  echo "FAIL: startup_node.sh must not require ucentral-client:latest for local readiness" >&2
+  exit 1
+fi
+if ! grep -q 'REQUIRED_IMAGES=("nats:2.10-alpine")' "$REPO_ROOT/scripts/startup_node.sh"; then
+  echo "FAIL: startup_node.sh must keep nats:2.10-alpine in REQUIRED_IMAGES" >&2
+  exit 1
+fi
 
 if ! pki2_enroll_operational "$TMP_DIR/pki2_ok" "$TMP_DIR/pki2.json" "$FACTORY_MNT" "$OP_DIR" >/dev/null 2>&1; then
   echo "FAIL: pki2_enroll_operational should succeed when pki2_client succeeds" >&2

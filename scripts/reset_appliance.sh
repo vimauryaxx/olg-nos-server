@@ -77,6 +77,7 @@ rm -f  "${TARGET_ROOT}/etc/olg/credential-generation.json"
 rm -f  "${TARGET_ROOT}/etc/ucentral/interface_map.json"
 rm -f  "${TARGET_ROOT}/run/olg/factory-verification.json"
 rm -f  "${TARGET_ROOT}/run/olg/boot-pki2-context.json"
+rm -f  "${TARGET_ROOT}/run/olg/ucentral-auth.json"
 rm -f  "${TARGET_ROOT}/run/olg/cloud-state.json"
 rm -f  "${TARGET_ROOT}/run/olg/local-state.json"
 

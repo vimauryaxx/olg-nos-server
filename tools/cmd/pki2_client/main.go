@@ -328,6 +328,15 @@ func runStatusMode(localStatePath, cloudStatePath, output string, stdout, stderr
 	case "text", "":
 		fmt.Fprintf(stdout, "Local state: %s\n", rep.LocalState.State)
 		fmt.Fprintf(stdout, "Cloud state: %s\n", rep.CloudState.State)
+		if rep.CloudState.CredentialsState != "" {
+			fmt.Fprintf(stdout, "  credentials: %s\n", rep.CloudState.CredentialsState)
+		}
+		if rep.CloudState.ContainerState != "" {
+			fmt.Fprintf(stdout, "  container: %s\n", rep.CloudState.ContainerState)
+		}
+		if rep.CloudState.ConnectivityState != "" {
+			fmt.Fprintf(stdout, "  connectivity: %s\n", rep.CloudState.ConnectivityState)
+		}
 		if rep.CloudState.LastError != "" {
 			fmt.Fprintf(stdout, "  last_error: %s\n", rep.CloudState.LastError)
 		}

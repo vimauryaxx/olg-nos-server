@@ -245,7 +245,43 @@ pki2_enroll_operational() {
   return 1
 }
 
-# pki2_write_local_handoff <boot_ctx_file> <local_state_file> <cloud_state_file> <factory_verified> <serial> <isolation_confirmed> <compose_file> <factory_dir> <device_certs_dir> <config_file>
+# pki2_begin_orchestrator_execution <boot_ctx_file> <local_state_file> <cloud_state_file> [auth_lock_file]
+# Atomically revokes any stale orchestrator authorization and marks local state INITIALIZING
+# under a short critical section before factory verification or hardware setup runs.
+pki2_begin_orchestrator_execution() {
+  local boot_ctx_file="${1:?boot_ctx_file required}"
+  local local_state_file="${2:?local_state_file required}"
+  local cloud_state_file="${3:?cloud_state_file required}"
+  local auth_lock_file="${4:-/run/olg/pki2-auth.lock}"
+
+  local now_ts
+  now_ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  mkdir -p "$(dirname "$boot_ctx_file")" "$(dirname "$local_state_file")" "$(dirname "$cloud_state_file")" "$(dirname "$auth_lock_file")"
+
+  (
+    if command -v flock >/dev/null 2>&1; then
+      flock -w 5 8 || true
+    fi
+    rm -f "$boot_ctx_file" "$(dirname "$boot_ctx_file")/ucentral-auth.json"
+    jq -n \
+      --arg state "INITIALIZING" \
+      --arg updated_at "$now_ts" \
+      '{state: $state, updated_at: $updated_at}' > "${local_state_file}.tmp"
+    chmod 0644 "${local_state_file}.tmp" 2>/dev/null || true
+    mv -f "${local_state_file}.tmp" "$local_state_file"
+
+    jq -n \
+      --arg state "ENROLLMENT_PENDING" \
+      --arg last_error "orchestrator initializing" \
+      --argjson permanent false \
+      --arg updated_at "$now_ts" \
+      '{state: $state, last_error: $last_error, permanent: $permanent, updated_at: $updated_at}' > "${cloud_state_file}.tmp"
+    chmod 0644 "${cloud_state_file}.tmp" 2>/dev/null || true
+    mv -f "${cloud_state_file}.tmp" "$cloud_state_file"
+  ) 8>"$auth_lock_file"
+}
+
+# pki2_write_local_handoff <boot_ctx_file> <local_state_file> <cloud_state_file> <factory_verified> <serial> <isolation_confirmed> <compose_file> <factory_dir> <device_certs_dir> <config_file> [execution_id] [auth_lock_file]
 # Writes separated local readiness and boot PKI2 handoff context for olg-pki2.service.
 pki2_write_local_handoff() {
   local boot_ctx_file="${1:?boot_ctx_file required}"
@@ -258,6 +294,8 @@ pki2_write_local_handoff() {
   local factory_dir="${8:-/etc/olg/factory}"
   local device_certs_dir="${9:-/etc/olg/device-certs}"
   local config_file="${10:-/usr/share/olg/pki2/config.json}"
+  local execution_id="${11:-}"
+  local auth_lock_file="${12:-/run/olg/pki2-auth.lock}"
 
   local now_ts boot_id=""
   now_ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -265,63 +303,78 @@ pki2_write_local_handoff() {
     boot_id=$(tr -d '[:space:]' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)
   fi
   [ -z "$boot_id" ] && boot_id="boot-$(date +%s)-$$"
-
-  mkdir -p "$(dirname "$boot_ctx_file")" "$(dirname "$local_state_file")" "$(dirname "$cloud_state_file")"
-
-  jq -n \
-    --arg state "READY" \
-    --arg vyos "reachable" \
-    --arg nats "ready" \
-    --arg updated_at "$now_ts" \
-    '{state: $state, vyos: $vyos, nats: $nats, updated_at: $updated_at}' > "${local_state_file}.tmp"
-  mv -f "${local_state_file}.tmp" "$local_state_file"
-
-  local fv_bool=false iso_bool=false
-  [ "$factory_verified" = "true" ] && fv_bool=true
-  [ "$isolation_confirmed" = "true" ] && iso_bool=true
-
-  jq -n \
-    --arg boot_id "$boot_id" \
-    --argjson factory_verified "$fv_bool" \
-    --arg serial "$serial" \
-    --argjson isolation_confirmed "$iso_bool" \
-    --arg compose_file "$compose_file" \
-    --arg factory_dir "$factory_dir" \
-    --arg device_certs_dir "$device_certs_dir" \
-    --arg host_config_path "$config_file" \
-    --arg local_state "READY" \
-    --arg updated_at "$now_ts" \
-    '{
-      boot_id: $boot_id,
-      factory_verified: $factory_verified,
-      serial: $serial,
-      isolation_confirmed: $isolation_confirmed,
-      compose_file: $compose_file,
-      factory_dir: $factory_dir,
-      device_certs_dir: $device_certs_dir,
-      host_config_path: $host_config_path,
-      local_state: $local_state,
-      updated_at: $updated_at
-    }' > "${boot_ctx_file}.tmp"
-  mv -f "${boot_ctx_file}.tmp" "$boot_ctx_file"
-
-  local init_cloud_state="ENROLLMENT_PENDING" init_err="" init_perm=false
-  if [ "$fv_bool" != "true" ]; then
-    init_cloud_state="ENROLLMENT_BLOCKED"
-    init_err="factory identity verification failed on current boot"
-    init_perm=true
-  elif [ "$iso_bool" != "true" ]; then
-    init_cloud_state="ISOLATION_FAILURE"
-    init_err="ucentral-client isolation not confirmed during startup"
+  if [ -z "$execution_id" ] && [ -r /proc/sys/kernel/random/uuid ]; then
+    execution_id=$(tr -d '[:space:]' < /proc/sys/kernel/random/uuid 2>/dev/null || true)
   fi
-  jq -n \
-    --arg state "$init_cloud_state" \
-    --arg serial "$serial" \
-    --arg last_error "$init_err" \
-    --argjson permanent "$init_perm" \
-    --arg updated_at "$now_ts" \
-    '{state: $state, serial: $serial, last_error: $last_error, permanent: $permanent, updated_at: $updated_at}' > "${cloud_state_file}.tmp"
-  mv -f "${cloud_state_file}.tmp" "$cloud_state_file"
+  [ -z "$execution_id" ] && execution_id="exec-$(date +%s)-$$"
+
+  mkdir -p "$(dirname "$boot_ctx_file")" "$(dirname "$local_state_file")" "$(dirname "$cloud_state_file")" "$(dirname "$auth_lock_file")"
+
+  (
+    if command -v flock >/dev/null 2>&1; then
+      flock -w 5 8 || true
+    fi
+
+    jq -n \
+      --arg state "READY" \
+      --arg vyos "reachable" \
+      --arg nats "ready" \
+      --arg updated_at "$now_ts" \
+      '{state: $state, vyos: $vyos, nats: $nats, updated_at: $updated_at}' > "${local_state_file}.tmp"
+    chmod 0644 "${local_state_file}.tmp" 2>/dev/null || true
+    mv -f "${local_state_file}.tmp" "$local_state_file"
+
+    local fv_bool=false iso_bool=false
+    [ "$factory_verified" = "true" ] && fv_bool=true
+    [ "$isolation_confirmed" = "true" ] && iso_bool=true
+
+    jq -n \
+      --arg boot_id "$boot_id" \
+      --arg execution_id "$execution_id" \
+      --argjson factory_verified "$fv_bool" \
+      --arg serial "$serial" \
+      --argjson isolation_confirmed "$iso_bool" \
+      --arg compose_file "$compose_file" \
+      --arg factory_dir "$factory_dir" \
+      --arg device_certs_dir "$device_certs_dir" \
+      --arg host_config_path "$config_file" \
+      --arg local_state "READY" \
+      --arg updated_at "$now_ts" \
+      '{
+        boot_id: $boot_id,
+        execution_id: $execution_id,
+        factory_verified: $factory_verified,
+        serial: $serial,
+        isolation_confirmed: $isolation_confirmed,
+        compose_file: $compose_file,
+        factory_dir: $factory_dir,
+        device_certs_dir: $device_certs_dir,
+        host_config_path: $host_config_path,
+        local_state: $local_state,
+        updated_at: $updated_at
+      }' > "${boot_ctx_file}.tmp"
+    chmod 0600 "${boot_ctx_file}.tmp" 2>/dev/null || true
+    mv -f "${boot_ctx_file}.tmp" "$boot_ctx_file"
+
+    local init_cloud_state="ENROLLMENT_PENDING" init_err="" init_perm=false
+    if [ "$fv_bool" != "true" ]; then
+      init_cloud_state="ENROLLMENT_BLOCKED"
+      init_err="factory identity verification failed on current boot"
+      init_perm=true
+    elif [ "$iso_bool" != "true" ]; then
+      init_cloud_state="ISOLATION_FAILURE"
+      init_err="ucentral-client isolation not confirmed during startup"
+    fi
+    jq -n \
+      --arg state "$init_cloud_state" \
+      --arg serial "$serial" \
+      --arg last_error "$init_err" \
+      --argjson permanent "$init_perm" \
+      --arg updated_at "$now_ts" \
+      '{state: $state, serial: $serial, last_error: $last_error, permanent: $permanent, updated_at: $updated_at}' > "${cloud_state_file}.tmp"
+    chmod 0644 "${cloud_state_file}.tmp" 2>/dev/null || true
+    mv -f "${cloud_state_file}.tmp" "$cloud_state_file"
+  ) 8>"$auth_lock_file"
 }
 
 # pki2_apply_ucentral_lifecycle <compose_file> <factory_verified>

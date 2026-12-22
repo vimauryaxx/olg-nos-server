@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -530,26 +531,17 @@ func postESTEnroll(
 }
 
 func parseRetryAfter(raw string, now time.Time, maxDelay time.Duration) time.Duration {
-	if now.IsZero() {
-		now = time.Now().UTC()
+	_, d := parseRetryAfterDeadline(raw, now, maxDelay)
+	return d
+}
+
+func parseRetryAfterDeadline(raw string, receiptNow time.Time, maxDelay time.Duration) (time.Time, time.Duration) {
+	if receiptNow.IsZero() {
+		receiptNow = time.Now().UTC()
+	} else {
+		receiptNow = receiptNow.UTC()
 	}
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		d := 60 * time.Second
-		if maxDelay > 0 && d > maxDelay {
-			return maxDelay
-		}
-		return d
-	}
-	if secs, err := strconv.Atoi(raw); err == nil && secs >= 0 {
-		d := time.Duration(secs) * time.Second
-		if maxDelay > 0 && d > maxDelay {
-			return maxDelay
-		}
-		return d
-	}
-	if t, err := http.ParseTime(raw); err == nil {
-		d := t.Sub(now)
+	clamp := func(d time.Duration) time.Duration {
 		if d < 0 {
 			return 0
 		}
@@ -558,11 +550,37 @@ func parseRetryAfter(raw string, now time.Time, maxDelay time.Duration) time.Dur
 		}
 		return d
 	}
-	d := 60 * time.Second
-	if maxDelay > 0 && d > maxDelay {
-		return maxDelay
+
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		d := clamp(60 * time.Second)
+		return receiptNow.Add(d), d
 	}
-	return d
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil && secs >= 0 {
+		maxSecs := int64(math.MaxInt64 / int64(time.Second))
+		var d time.Duration
+		if secs > maxSecs {
+			d = time.Duration(math.MaxInt64)
+		} else {
+			d = time.Duration(secs) * time.Second
+		}
+		d = clamp(d)
+		return receiptNow.Add(d), d
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		abs := t.UTC()
+		d := abs.Sub(receiptNow)
+		if d <= 0 {
+			return receiptNow, 0
+		}
+		if maxDelay > 0 && d > maxDelay {
+			d = maxDelay
+			return receiptNow.Add(d), d
+		}
+		return abs, d
+	}
+	d := clamp(60 * time.Second)
+	return receiptNow.Add(d), d
 }
 
 // ESTHTTPError represents a non-200/202 HTTP status from an EST endpoint.
@@ -584,6 +602,8 @@ func (e *ESTHTTPError) Error() string {
 // ESTPendingError indicates the EST server returned HTTP 202 Accepted with Retry-After.
 type ESTPendingError struct {
 	RetryAfter time.Duration
+	ReceivedAt time.Time
+	NextPollAt time.Time
 }
 
 func (e *ESTPendingError) Error() string {
@@ -614,8 +634,13 @@ func postESTEnrollOnce(
 		return nil, fmt.Errorf("est: read %s response: %w", endpoint, readErr)
 	}
 	if resp.StatusCode == http.StatusAccepted {
-		delay := parseRetryAfter(resp.Header.Get("Retry-After"), opts.Now(), opts.MaxRetryAfter)
-		return nil, &ESTPendingError{RetryAfter: delay}
+		receiptNow := opts.Now().UTC()
+		deadline, delay := parseRetryAfterDeadline(resp.Header.Get("Retry-After"), receiptNow, opts.MaxRetryAfter)
+		return nil, &ESTPendingError{
+			RetryAfter: delay,
+			ReceivedAt: receiptNow,
+			NextPollAt: deadline,
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, &ESTHTTPError{

@@ -553,3 +553,42 @@ func TestESTServerTLSRequiresBirthCAEvenWhenOperationalRootPinned(t *testing.T) 
 		t.Fatal("expected EST TLS handshake to reject server cert signed only by operational_roots.ca (not birth.ca)")
 	}
 }
+
+func TestParseRetryAfterDeadline(t *testing.T) {
+	receipt := time.Date(2026, 12, 22, 10, 3, 10, 0, time.UTC)
+	maxDelay := 24 * time.Hour
+
+	// Delta seconds: 300 -> receipt + 300s
+	dl, d := parseRetryAfterDeadline("300", receipt, maxDelay)
+	if d != 300*time.Second || !dl.Equal(receipt.Add(300*time.Second)) {
+		t.Fatalf("delta 300: got deadline=%s delay=%s", dl, d)
+	}
+	// Delta seconds: 0 -> receipt, 0s
+	dl, d = parseRetryAfterDeadline("0", receipt, maxDelay)
+	if d != 0 || !dl.Equal(receipt) {
+		t.Fatalf("delta 0: got deadline=%s delay=%s", dl, d)
+	}
+	// HTTP-date in future -> exact absolute deadline
+	absFuture := receipt.Add(450 * time.Second)
+	dl, d = parseRetryAfterDeadline(absFuture.Format(http.TimeFormat), receipt, maxDelay)
+	if d != 450*time.Second || !dl.Equal(absFuture) {
+		t.Fatalf("http-date future: got deadline=%s delay=%s", dl, d)
+	}
+	// HTTP-date in past -> 0s at receipt
+	dl, d = parseRetryAfterDeadline(receipt.Add(-30*time.Second).Format(http.TimeFormat), receipt, maxDelay)
+	if d != 0 || !dl.Equal(receipt) {
+		t.Fatalf("http-date past: got deadline=%s delay=%s", dl, d)
+	}
+	// Overflow -> safely clamped to maxDelay without negative duration
+	dl, d = parseRetryAfterDeadline("999999999999999999", receipt, maxDelay)
+	if d != maxDelay || !dl.Equal(receipt.Add(maxDelay)) {
+		t.Fatalf("overflow: got deadline=%s delay=%s", dl, d)
+	}
+	// Missing/invalid -> 60s default
+	for _, raw := range []string{"", "not-a-date", "-5"} {
+		dl, d = parseRetryAfterDeadline(raw, receipt, maxDelay)
+		if d != 60*time.Second || !dl.Equal(receipt.Add(60*time.Second)) {
+			t.Fatalf("invalid %q: got deadline=%s delay=%s", raw, dl, d)
+		}
+	}
+}

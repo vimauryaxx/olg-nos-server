@@ -49,6 +49,19 @@ fi
 # shellcheck source=lib/pki2.sh
 source "$SCRIPT_DIR/lib/pki2.sh"
 
+# Revoke any stale cloud authorization from an earlier orchestrator execution on this boot
+# before factory verification or hardware reconciliation can fail.
+OLG_EXECUTION_ID=""
+if [ -r /proc/sys/kernel/random/uuid ]; then
+  OLG_EXECUTION_ID=$(tr -d '[:space:]' < /proc/sys/kernel/random/uuid 2>/dev/null || true)
+fi
+[ -z "$OLG_EXECUTION_ID" ] && OLG_EXECUTION_ID="exec-$(date +%s)-$$"
+pki2_begin_orchestrator_execution \
+  "/run/olg/boot-pki2-context.json" \
+  "/run/olg/local-state.json" \
+  "/run/olg/cloud-state.json" \
+  "/run/olg/pki2-auth.lock"
+
 # Global Paths
 OPT_OLG_DIR="/opt/olg"
 IMAGES_DIR="$OPT_OLG_DIR/images"
@@ -179,18 +192,29 @@ if ! (cd "$(dirname "$GOLDEN_IMAGE_PATH")" && sha256sum -c "$CHECKSUM_FILE" >/de
 fi
 log_info "Golden master image integrity verified [OK]."
 
-# Auto-load pre-cached offline Docker container images if present
+# Auto-load pre-cached offline local NATS container image if present.
+# ucentral-client image loading/verification is owned by olg-pki2.service so a missing
+# or corrupt cloud image never delays or aborts local VyOS/NATS startup (F55).
 if [ -d "$OPT_OLG_DIR/docker-cache" ]; then
-  log_info "Loading pre-cached offline Docker container images..."
+  log_info "Loading pre-cached offline NATS container image..."
   for img_tar in "$OPT_OLG_DIR/docker-cache"/*.tar; do
     if [ -f "$img_tar" ]; then
+      case "$(basename "$img_tar")" in
+        *ucentral*)
+          continue
+          ;;
+      esac
       log_info "Loading container image archive: $(basename "$img_tar")"
-      docker load -i "$img_tar" || log_warn "Failed to load $img_tar"
+      if command -v timeout >/dev/null 2>&1; then
+        timeout -k 2 "${PKI2_DOCKER_CMD_TIMEOUT:-15}" docker load -i "$img_tar" || log_warn "Failed to load $img_tar"
+      else
+        docker load -i "$img_tar" || log_warn "Failed to load $img_tar"
+      fi
     fi
   done
 fi
 
-REQUIRED_IMAGES=("nats:2.10-alpine" "ucentral-client:latest")
+REQUIRED_IMAGES=("nats:2.10-alpine")
 for img in "${REQUIRED_IMAGES[@]}"; do
   if ! docker image inspect "$img" >/dev/null 2>&1; then
     log_error "Required local container image '$img' is missing from local Docker cache (offline appliance requires pre-cached images)."
@@ -1412,7 +1436,9 @@ pki2_write_local_handoff \
   "$OPT_OLG_DIR/docker-compose.yml" \
   "$PKI2_FACTORY_DIR" \
   "$DEVICE_CERTS_DIR" \
-  "$PKI2_CONFIG_FILE"
+  "$PKI2_CONFIG_FILE" \
+  "$OLG_EXECUTION_ID" \
+  "/run/olg/pki2-auth.lock"
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl start --no-block olg-pki2.service >/dev/null 2>&1 || \

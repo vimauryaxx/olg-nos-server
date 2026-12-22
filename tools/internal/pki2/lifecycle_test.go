@@ -1302,3 +1302,284 @@ func TestLifecycleHTTP202PersistenceFailureDoesNotPollEarly(t *testing.T) {
 		t.Fatalf("polled early at %v (expected >= 300s after %v)", pollTimes[1], pollTimes[0])
 	}
 }
+
+func TestLifecycleSecondHTTP202PersistenceFailureAndRestart(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	var mu sync.Mutex
+	var csrs []string
+	var pollTimes []time.Time
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/cacerts") {
+			der, _ := EncodePKCS7CertsOnly([]*x509.Certificate{f.intCA.Cert})
+			w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(der)))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/simpleenroll") {
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			nowSnap := f.now
+			csrs = append(csrs, string(body))
+			pollTimes = append(pollTimes, nowSnap)
+			n := len(csrs)
+			mu.Unlock()
+			if n == 1 {
+				w.Header().Set("Retry-After", "300")
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			if n == 2 {
+				// Second HTTP 202: make deviceDir read-only so saving the new 10:10 deadline fails,
+				// leaving the old 10:05 deadline inside pending-enroll.json.
+				_ = os.Chmod(f.deviceDir, 0o555)
+				w.Header().Set("Retry-After", "300")
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			csrDER, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(string(body)))
+			csr, err := x509.ParseCertificateRequest(csrDER)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			opTmpl := &x509.Certificate{
+				SerialNumber: big.NewInt(951),
+				Subject:      pkix.Name{CommonName: f.serial, Organization: []string{"OpenLAN"}},
+				NotBefore:    nowSnap.Add(-time.Hour),
+				NotAfter:     nowSnap.AddDate(2, 0, 0),
+				KeyUsage:     x509.KeyUsageDigitalSignature,
+				ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			}
+			opDER, err := x509.CreateCertificate(rand.Reader, opTmpl, f.intCA.Cert, csr.PublicKey, f.intCA.Key)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			issued, _ := x509.ParseCertificate(opDER)
+			der, _ := EncodePKCS7CertsOnly([]*x509.Certificate{issued})
+			w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(der)))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	defer func() { _ = os.Chmod(f.deviceDir, 0o755) }()
+
+	_ = os.WriteFile(f.cfgPath, []byte(`{"est_url":"`+srv.URL+`/.well-known/est","environment":"production"}`), 0o444)
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	opts := LifecycleOptions{
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
+		CloudStatePath:     f.cloudPath,
+		RebootRequiredPath: f.rebootPath,
+		LifecycleLockPath:  f.lockPath,
+		AuthLockPath:       f.authLockPath,
+		HostEnvironment:    EnvProduction,
+		SkipEgressCheck:    true,
+		ExtraRootCAs:       pool,
+		ReadBootID:         testBootIDReader(),
+		InitialBackoff:     10 * time.Second,
+		MaxBackoff:         60 * time.Second,
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return f.now
+		},
+		Sleep: func(_ context.Context, d time.Duration) error {
+			mu.Lock()
+			f.now = f.now.Add(d)
+			mu.Unlock()
+			return nil
+		},
+		VerifyIsolation: func(context.Context, string) error { return nil },
+		StartUCentral:   func(context.Context, string) error { return nil },
+	}
+
+	// 10:00 -> First HTTP 202 (Retry-After: 300 -> 10:05) succeeds in persisting.
+	done, wait, _, err := RunLifecycleStep(context.Background(), opts, 0)
+	if done || err != nil || wait != 300*time.Second {
+		t.Fatalf("step 1 expected pending 300s, got done=%v wait=%v err=%v", done, wait, err)
+	}
+
+	// 10:05 -> Second HTTP 202 (Retry-After: 300 -> 10:10) fails to persist pending-enroll.json.
+	mu.Lock()
+	f.now = f.now.Add(300 * time.Second)
+	mu.Unlock()
+	done, _, _, err = RunLifecycleStep(context.Background(), opts, 0)
+	if done || err == nil {
+		t.Fatalf("step 2 expected persistence error, got done=%v err=%v", done, err)
+	}
+	_ = os.Chmod(f.deviceDir, 0o755)
+
+	// 10:06 -> Worker restarts (fresh RunLifecycleStep): must reconcile 10:05 with 10:10 and wait 240s, NOT poll EST!
+	mu.Lock()
+	f.now = f.now.Add(60 * time.Second)
+	mu.Unlock()
+	done, wait, _, err = RunLifecycleStep(context.Background(), opts, 0)
+	if done || err != nil || wait != 240*time.Second {
+		t.Fatalf("restart step expected wait=240s (10:10 - 10:06), got done=%v wait=%v err=%v", done, wait, err)
+	}
+	mu.Lock()
+	if len(csrs) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 0 premature EST polls after restart at 10:06, got %d total", len(csrs))
+	}
+	mu.Unlock()
+
+	// Complete lifecycle: sleeps 240s to 10:10 and submits the 3rd POST with the same CSR.
+	if err := RunLifecycle(context.Background(), opts); err != nil {
+		t.Fatalf("RunLifecycle failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(csrs) != 3 {
+		t.Fatalf("expected 3 /simpleenroll POSTs total, got %d", len(csrs))
+	}
+	if csrs[0] != csrs[1] || csrs[1] != csrs[2] {
+		t.Fatalf("expected identical CSR across both HTTP 202s and restart")
+	}
+	if pollTimes[2].Sub(pollTimes[1]) < 300*time.Second {
+		t.Fatalf("polled early at %v (expected >= 300s after %v)", pollTimes[2], pollTimes[1])
+	}
+}
+
+func TestLifecyclePostStartInspectFailureRetainsCredentialsReadyAndRetriesWithoutEST(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	var estPosts atomic.Int32
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/cacerts") {
+			der, _ := EncodePKCS7CertsOnly([]*x509.Certificate{f.intCA.Cert})
+			w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(der)))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/simpleenroll") {
+			estPosts.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			csrDER, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(string(body)))
+			csr, err := x509.ParseCertificateRequest(csrDER)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			opTmpl := &x509.Certificate{
+				SerialNumber: big.NewInt(960),
+				Subject:      pkix.Name{CommonName: f.serial, Organization: []string{"OpenLAN"}},
+				NotBefore:    f.now.Add(-time.Hour),
+				NotAfter:     f.now.AddDate(2, 0, 0),
+				KeyUsage:     x509.KeyUsageDigitalSignature,
+				ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			}
+			opDER, _ := x509.CreateCertificate(rand.Reader, opTmpl, f.intCA.Cert, csr.PublicKey, f.intCA.Key)
+			issued, _ := x509.ParseCertificate(opDER)
+			der, _ := EncodePKCS7CertsOnly([]*x509.Certificate{issued})
+			w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(der)))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	_ = os.WriteFile(f.cfgPath, []byte(`{"est_url":"`+srv.URL+`/.well-known/est","environment":"production"}`), 0o444)
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	// Simulate 3 post-start inspect failures (1: inspect error, 2: exited/not running, 3: empty container ID),
+	// followed by a healthy running container with a valid container ID.
+	var startCalls atomic.Int32
+	var inspectPhase atomic.Int32
+	opts := LifecycleOptions{
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
+		CloudStatePath:     f.cloudPath,
+		RebootRequiredPath: f.rebootPath,
+		LifecycleLockPath:  f.lockPath,
+		AuthLockPath:       f.authLockPath,
+		UCentralAuthPath:   filepath.Join(filepath.Dir(f.cloudPath), "ucentral-auth.json"),
+		HostEnvironment:    EnvProduction,
+		SkipEgressCheck:    true,
+		ExtraRootCAs:       pool,
+		ReadBootID:         testBootIDReader(),
+		InitialBackoff:     10 * time.Second,
+		MaxBackoff:         60 * time.Second,
+		Now:                func() time.Time { return f.now },
+		Sleep:              func(_ context.Context, d time.Duration) error { f.now = f.now.Add(d); return nil },
+		VerifyIsolation:    func(context.Context, string) error { return nil },
+		EnsureUCentralImg:  func(context.Context, string, string) error { return nil },
+		StartUCentral: func(context.Context, string) error {
+			startCalls.Add(1)
+			return nil
+		},
+		InspectUCentral: func(context.Context, string) (*UCentralContainerState, error) {
+			// Only fail/degrade on post-start inspections (when startCalls > inspectPhase).
+			if startCalls.Load() == 0 {
+				return &UCentralContainerState{Running: false}, nil
+			}
+			phase := inspectPhase.Add(1)
+			switch phase {
+			case 1:
+				return nil, errors.New("docker inspect failed")
+			case 2, 3:
+				// Before retry 2: not running; after start 2: still not running.
+				return &UCentralContainerState{Running: false}, nil
+			case 4:
+				// Before retry 3: not running.
+				return &UCentralContainerState{Running: false}, nil
+			case 5:
+				// After start 3: running, but missing container ID.
+				return &UCentralContainerState{Running: true, ContainerID: ""}, nil
+			case 6:
+				// Before retry 4: not running.
+				return &UCentralContainerState{Running: false}, nil
+			default:
+				return &UCentralContainerState{Running: true, ContainerID: "cid-healthy"}, nil
+			}
+		},
+	}
+
+	// Step 1: enrolls once, starts uCentral, post-start inspect fails -> CREDENTIALS_READY, not UCENTRAL_STARTED.
+	done, _, nextAttempt, err := RunLifecycleStep(context.Background(), opts, 0)
+	if done || err == nil {
+		t.Fatalf("expected post-start inspect error, got done=%v err=%v", done, err)
+	}
+	if rec := f.readCloudState(t); rec.State != CloudStateCredentialsReady || rec.CredentialsState != CloudStateCredentialsReady {
+		t.Fatalf("expected CREDENTIALS_READY after post-start inspect error, got %+v", rec)
+	}
+
+	// Step 2: container exited immediately after start -> CREDENTIALS_READY, 0 extra EST requests.
+	done, _, nextAttempt, err = RunLifecycleStep(context.Background(), opts, nextAttempt)
+	if done || err == nil {
+		t.Fatalf("expected not-running error, got done=%v err=%v", done, err)
+	}
+	if rec := f.readCloudState(t); rec.State != CloudStateCredentialsReady || rec.ContainerState != "START_FAILED" {
+		t.Fatalf("expected CREDENTIALS_READY/START_FAILED when container not running, got %+v", rec)
+	}
+
+	// Step 3: missing container ID -> CREDENTIALS_READY, 0 extra EST requests.
+	done, _, nextAttempt, err = RunLifecycleStep(context.Background(), opts, nextAttempt)
+	if done || err == nil {
+		t.Fatalf("expected missing container ID error, got done=%v err=%v", done, err)
+	}
+	if rec := f.readCloudState(t); rec.State != CloudStateCredentialsReady {
+		t.Fatalf("expected CREDENTIALS_READY when container ID missing, got %+v", rec)
+	}
+
+	// Step 4: healthy running container with valid ID -> UCENTRAL_STARTED, still only 1 EST enrollment.
+	done, _, _, err = RunLifecycleStep(context.Background(), opts, nextAttempt)
+	if !done || err != nil {
+		t.Fatalf("expected UCENTRAL_STARTED on recovery, got done=%v err=%v", done, err)
+	}
+	if rec := f.readCloudState(t); rec.State != CloudStateUCentralStarted || rec.CredentialsState != CloudStateCredentialsReady {
+		t.Fatalf("expected UCENTRAL_STARTED on recovery, got %+v", rec)
+	}
+	if estPosts.Load() != 1 {
+		t.Fatalf("expected exactly 1 EST /simpleenroll request across activation retries, got %d", estPosts.Load())
+	}
+}

@@ -81,9 +81,10 @@ type CloudStateRecord struct {
 	ConnectivityState string `json:"connectivity_state,omitempty"`
 	Serial            string `json:"serial,omitempty"`
 	LastError         string `json:"last_error,omitempty"`
-	NextRetry         string `json:"next_retry,omitempty"`
-	RetryAfterAt      string `json:"retry_after_at,omitempty"`
-	Attempt           int    `json:"attempt,omitempty"`
+	NextRetry             string `json:"next_retry,omitempty"`
+	RetryAfterAt          string `json:"retry_after_at,omitempty"`
+	PendingCSRFingerprint string `json:"pending_csr_fingerprint,omitempty"`
+	Attempt               int    `json:"attempt,omitempty"`
 	PendingCSR        bool   `json:"pending_csr,omitempty"`
 	Permanent         bool   `json:"permanent,omitempty"`
 	UpdatedAt         string `json:"updated_at"`
@@ -227,8 +228,21 @@ func (o LifecycleOptions) withDefaults() LifecycleOptions {
 	}
 	if o.InspectUCentral == nil {
 		if o.StartUCentral != nil {
-			// Unit tests that mock StartUCentral without InspectUCentral assume container is stopped.
+			// Unit tests that mock StartUCentral without InspectUCentral assume container
+			// starts stopped and becomes running with a container ID after StartUCentral succeeds.
+			origStart := o.StartUCentral
+			var started bool
+			o.StartUCentral = func(ctx context.Context, composeFile string) error {
+				if err := origStart(ctx, composeFile); err != nil {
+					return err
+				}
+				started = true
+				return nil
+			}
 			o.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+				if started {
+					return &UCentralContainerState{Running: true, ContainerID: "mock-ucentral-id"}, nil
+				}
 				return &UCentralContainerState{Running: false}, nil
 			}
 		} else {
@@ -446,14 +460,15 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 					nextRetry = curNow.Add(backoff).Format(time.RFC3339)
 				}
 				_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-					State:        CloudStateEnrollmentPending,
-					Serial:       bootCtx.Serial,
-					LastError:    fmt.Sprintf("persist pending enrollment state %q: %v", pendingPath, saveErr),
-					NextRetry:    nextRetry,
-					RetryAfterAt: (*pendingFallback).NextPollAt,
-					Attempt:      failureAttempt + 1,
-					PendingCSR:   true,
-					UpdatedAt:    curNow.Format(time.RFC3339),
+					State:                 CloudStateEnrollmentPending,
+					Serial:                bootCtx.Serial,
+					LastError:             fmt.Sprintf("persist pending enrollment state %q: %v", pendingPath, saveErr),
+					NextRetry:             nextRetry,
+					RetryAfterAt:          (*pendingFallback).NextPollAt,
+					PendingCSRFingerprint: pendingCSRFingerprint((*pendingFallback).CSRB64),
+					Attempt:               failureAttempt + 1,
+					PendingCSR:            true,
+					UpdatedAt:             curNow.Format(time.RFC3339),
 				})
 				return false, backoff, failureAttempt + 1, saveErr
 			}
@@ -465,24 +480,32 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 		_ = os.Remove(pendingPath)
 		pending = nil
 	}
-	if pending != nil && pending.NextPollAt == "" && opts.CloudStatePath != "" {
-		if statusReport, stErr := LoadStatusReport(opts.LocalStatePath, opts.CloudStatePath); stErr == nil && statusReport != nil && statusReport.CloudState.PendingCSR && statusReport.CloudState.RetryAfterAt != "" {
-			if _, parseErr := time.Parse(time.RFC3339, statusReport.CloudState.RetryAfterAt); parseErr == nil {
-				pending.NextPollAt = statusReport.CloudState.RetryAfterAt
-				if saveErr := savePendingEnrollState(pendingPath, pending); saveErr != nil {
-					curNow := opts.Now().UTC()
-					backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
-					_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-						State:        CloudStateEnrollmentPending,
-						Serial:       bootCtx.Serial,
-						LastError:    fmt.Sprintf("persist pending enrollment state %q: %v", pendingPath, saveErr),
-						NextRetry:    pending.NextPollAt,
-						RetryAfterAt: pending.NextPollAt,
-						Attempt:      failureAttempt + 1,
-						PendingCSR:   true,
-						UpdatedAt:    curNow.Format(time.RFC3339),
-					})
-					return false, backoff, failureAttempt + 1, saveErr
+	if pending != nil && opts.CloudStatePath != "" {
+		if statusReport, stErr := LoadStatusReport(opts.LocalStatePath, opts.CloudStatePath); stErr == nil && statusReport != nil &&
+			statusReport.CloudState.PendingCSR &&
+			statusReport.CloudState.Serial == pending.Serial &&
+			statusReport.CloudState.RetryAfterAt != "" &&
+			(statusReport.CloudState.PendingCSRFingerprint == "" || statusReport.CloudState.PendingCSRFingerprint == pendingCSRFingerprint(pending.CSRB64)) {
+			if diagDeadline, parseErr := time.Parse(time.RFC3339, statusReport.CloudState.RetryAfterAt); parseErr == nil {
+				curDeadline, curErr := time.Parse(time.RFC3339, pending.NextPollAt)
+				if pending.NextPollAt == "" || curErr != nil || diagDeadline.After(curDeadline) {
+					pending.NextPollAt = diagDeadline.UTC().Format(time.RFC3339)
+					if saveErr := savePendingEnrollState(pendingPath, pending); saveErr != nil {
+						curNow := opts.Now().UTC()
+						backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
+						_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+							State:                 CloudStateEnrollmentPending,
+							Serial:                bootCtx.Serial,
+							LastError:             fmt.Sprintf("persist pending enrollment state %q: %v", pendingPath, saveErr),
+							NextRetry:             pending.NextPollAt,
+							RetryAfterAt:          pending.NextPollAt,
+							PendingCSRFingerprint: pendingCSRFingerprint(pending.CSRB64),
+							Attempt:               failureAttempt + 1,
+							PendingCSR:            true,
+							UpdatedAt:             curNow.Format(time.RFC3339),
+						})
+						return false, backoff, failureAttempt + 1, saveErr
+					}
 				}
 			}
 		}
@@ -493,13 +516,15 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 			if curNow.Before(nextPoll) {
 				wait := nextPoll.Sub(curNow)
 				_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-					State:      CloudStateEnrollmentPending,
-					Serial:     bootCtx.Serial,
-					LastError:  "EST HTTP 202 pending Retry-After",
-					NextRetry:  nextPoll.UTC().Format(time.RFC3339),
-					Attempt:    pending.Attempt,
-					PendingCSR: true,
-					UpdatedAt:  curNow.Format(time.RFC3339),
+					State:                 CloudStateEnrollmentPending,
+					Serial:                bootCtx.Serial,
+					LastError:             "EST HTTP 202 pending Retry-After",
+					NextRetry:             nextPoll.UTC().Format(time.RFC3339),
+					RetryAfterAt:          nextPoll.UTC().Format(time.RFC3339),
+					PendingCSRFingerprint: pendingCSRFingerprint(pending.CSRB64),
+					Attempt:               pending.Attempt,
+					PendingCSR:            true,
+					UpdatedAt:             curNow.Format(time.RFC3339),
 				})
 				return false, wait, failureAttempt, nil
 			}
@@ -555,27 +580,33 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 					}
 					backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
 					_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-						State:        CloudStateEnrollmentPending,
-						Serial:       bootCtx.Serial,
-						LastError:    fmt.Sprintf("persist pending enrollment state %q: %v", pendingPath, saveErr),
-						NextRetry:    deadline.Format(time.RFC3339),
-						RetryAfterAt: deadline.Format(time.RFC3339),
-						Attempt:      failureAttempt + 1,
-						PendingCSR:   true,
-						UpdatedAt:    curNow.Format(time.RFC3339),
+						State:                 CloudStateEnrollmentPending,
+						Serial:                bootCtx.Serial,
+						LastError:             fmt.Sprintf("persist pending enrollment state %q: %v", pendingPath, saveErr),
+						NextRetry:             deadline.Format(time.RFC3339),
+						RetryAfterAt:          deadline.Format(time.RFC3339),
+						PendingCSRFingerprint: pendingCSRFingerprint(nextPending.CSRB64),
+						Attempt:               failureAttempt + 1,
+						PendingCSR:            true,
+						UpdatedAt:             curNow.Format(time.RFC3339),
 					})
 					return false, backoff, failureAttempt + 1, saveErr
 				}
 			}
+			var pendingFP string
+			if nextPending != nil {
+				pendingFP = pendingCSRFingerprint(nextPending.CSRB64)
+			}
 			_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
-				State:        CloudStateEnrollmentPending,
-				Serial:       bootCtx.Serial,
-				LastError:    pendingErr.Error(),
-				NextRetry:    deadline.Format(time.RFC3339),
-				RetryAfterAt: deadline.Format(time.RFC3339),
-				Attempt:      pendingAttempt(nextPending),
-				PendingCSR:   true,
-				UpdatedAt:    curNow.Format(time.RFC3339),
+				State:                 CloudStateEnrollmentPending,
+				Serial:                bootCtx.Serial,
+				LastError:             pendingErr.Error(),
+				NextRetry:             deadline.Format(time.RFC3339),
+				RetryAfterAt:          deadline.Format(time.RFC3339),
+				PendingCSRFingerprint: pendingFP,
+				Attempt:               pendingAttempt(nextPending),
+				PendingCSR:            true,
+				UpdatedAt:             curNow.Format(time.RFC3339),
 			})
 			return false, wait, 0, nil
 		}
@@ -685,10 +716,37 @@ func activateAuthorizedUCentral(
 		return false, backoff, failureAttempt + 1, startErr
 	}
 
-	var containerID string
-	if st, iErr := opts.InspectUCentral(ctx, composeFile); iErr == nil && st != nil && st.Running {
-		containerID = st.ContainerID
+	st, iErr := opts.InspectUCentral(ctx, composeFile)
+	if iErr != nil || st == nil || !st.Running || strings.TrimSpace(st.ContainerID) == "" {
+		_ = os.Remove(opts.UCentralAuthPath)
+		var reason string
+		var retErr error
+		if iErr != nil {
+			reason = fmt.Sprintf("inspect ucentral-client after start: %v", iErr)
+			retErr = iErr
+		} else if st == nil || !st.Running {
+			reason = "ucentral-client container not running after start"
+			retErr = errors.New(reason)
+		} else {
+			reason = "ucentral-client container ID unavailable after start"
+			retErr = errors.New(reason)
+		}
+		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
+		curNow := opts.Now().UTC()
+		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+			State:             CloudStateCredentialsReady,
+			CredentialsState:  CloudStateCredentialsReady,
+			ContainerState:    "START_FAILED",
+			ConnectivityState: ConnectivityUnknown,
+			Serial:            bootCtx.Serial,
+			LastError:         reason,
+			NextRetry:         curNow.Add(backoff).Format(time.RFC3339),
+			Attempt:           failureAttempt + 1,
+			UpdatedAt:         curNow.Format(time.RFC3339),
+		})
+		return false, backoff, failureAttempt + 1, retErr
 	}
+	containerID := strings.TrimSpace(st.ContainerID)
 	fp, gen := computeOperationalFingerprint(deviceDir)
 	_ = saveUCentralAuthRecord(opts.UCentralAuthPath, UCentralAuthRecord{
 		BootID:                bootCtx.BootID,
@@ -1199,6 +1257,14 @@ func computeBackoff(initial, max time.Duration, attempt int) time.Duration {
 		return max
 	}
 	return d
+}
+
+func pendingCSRFingerprint(csrB64 []byte) string {
+	if len(csrB64) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(csrB64)
+	return hex.EncodeToString(sum[:])
 }
 
 func pendingAttempt(p *PendingEnrollState) int {

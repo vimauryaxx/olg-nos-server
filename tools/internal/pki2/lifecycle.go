@@ -238,8 +238,13 @@ func (o LifecycleOptions) withDefaults() LifecycleOptions {
 		}
 	}
 	if o.EnsureUCentralImg == nil {
-		o.EnsureUCentralImg = func(ctx context.Context, image, cacheDir string) error {
-			return ensureDockerUCentralImage(ctx, image, cacheDir, o.DockerCmdTimeout, o.ImageLoadTimeout)
+		if o.StartUCentral != nil {
+			// Unit tests that mock StartUCentral without EnsureUCentralImg assume image is available.
+			o.EnsureUCentralImg = func(context.Context, string, string) error { return nil }
+		} else {
+			o.EnsureUCentralImg = func(ctx context.Context, image, cacheDir string) error {
+				return ensureDockerUCentralImage(ctx, image, cacheDir, o.DockerCmdTimeout, o.ImageLoadTimeout)
+			}
 		}
 	}
 	if o.StartUCentral == nil {

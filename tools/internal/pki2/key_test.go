@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"math/big"
 	"testing"
 	"time"
 )
@@ -58,6 +59,10 @@ func TestParseAndLoadPrivateKeySupportedAndRejected(t *testing.T) {
 		if signer == nil {
 			t.Fatalf("valid key case %d returned nil signer", i)
 		}
+	}
+
+	if err := ValidatePublicKey(&rsa.PublicKey{N: new(big.Int).SetBit(new(big.Int), 4895, 1), E: 65537}); err != nil {
+		t.Fatalf("expected 4896-bit RSA public key to be accepted: %v", err)
 	}
 
 	// Unsupported keys: RSA 1024, ECDSA P-384, Ed25519, trailing data, empty PEM, encrypted header.

@@ -74,13 +74,13 @@ func ParsePrivateKeyPEM(pemData []byte) (crypto.Signer, error) {
 }
 
 // ValidatePublicKey enforces the REQ-OLG-PKI-01.2 supported key algorithms and sizes:
-// RSA 2048 or 4096 bits, or ECDSA NIST P-256.
+// RSA >= 2048 bits (up to 8192 bits), or ECDSA NIST P-256.
 func ValidatePublicKey(pub crypto.PublicKey) error {
 	switch k := pub.(type) {
 	case *rsa.PublicKey:
 		bits := k.N.BitLen()
-		if bits != 2048 && bits != 4096 {
-			return fmt.Errorf("pki2: unsupported RSA key size %d bits (allowed: 2048, 4096)", bits)
+		if bits < 2048 || bits > 8192 {
+			return fmt.Errorf("pki2: unsupported RSA key size %d bits (allowed: 2048..8192)", bits)
 		}
 		return nil
 	case *ecdsa.PublicKey:

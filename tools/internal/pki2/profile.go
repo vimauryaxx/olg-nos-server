@@ -128,7 +128,8 @@ func ValidateCertificateLifetime(cert *x509.Certificate, profile CertificateProf
 
 	switch profile {
 	case ProfileBirth:
-		minEnd := nb.AddDate(10, 0, 0)
+		// Accept 3650 days (standard `-days 3650` 10-year issuance) through 20 calendar years.
+		minEnd := nb.Add(10 * 365 * 24 * time.Hour)
 		maxEnd := nb.AddDate(20, 0, 0)
 		if na.Before(minEnd) || na.After(maxEnd) {
 			return fmt.Errorf("pki2: birth certificate lifetime (%s to %s) outside required 10 to 20 year range", nb.Format(time.RFC3339), na.Format(time.RFC3339))

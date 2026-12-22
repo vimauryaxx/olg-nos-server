@@ -729,9 +729,13 @@ func runDurableEnrollStep(
 		}
 	}
 
-	caIntermediates, err := fetchCACerts(ctx, baseURL, httpClient)
-	if err != nil {
-		return nil, pending, err
+	deferCACerts := false
+	caIntermediates, caErr := fetchCACerts(ctx, baseURL, httpClient)
+	if caErr != nil {
+		if !isESTAuthDenied(caErr) {
+			return nil, pending, caErr
+		}
+		deferCACerts = true
 	}
 
 	var opKey crypto.Signer
@@ -782,6 +786,13 @@ func runDurableEnrollStep(
 	leaf, intermediates := splitLeafAndIntermediates(issuedCerts, serial, caIntermediates)
 	if leaf == nil {
 		return nil, nextPending, fmt.Errorf("%w: enrollment response did not contain a leaf end-entity certificate", errPermanentValidation)
+	}
+	if deferCACerts {
+		caIntermediates, err = fetchCACertsWithOperationalTLS(ctx, baseURL, serverRoots, opts.HTTPTimeout, leaf, intermediates, opKey)
+		if err != nil {
+			return nil, nextPending, err
+		}
+		leaf, intermediates = splitLeafAndIntermediates(issuedCerts, serial, caIntermediates)
 	}
 
 	opTrust := pinnedOpTrust

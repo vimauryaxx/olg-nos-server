@@ -151,8 +151,8 @@ func TestValidateCertificateLifetimeBoundaries(t *testing.T) {
 		na      time.Time
 		wantErr bool
 	}{
-		{name: "birth 10y-1s", profile: ProfileBirth, bundle: prodBundle, na: nb.AddDate(10, 0, 0).Add(-time.Second), wantErr: true},
-		{name: "birth exact 10y", profile: ProfileBirth, bundle: prodBundle, na: nb.AddDate(10, 0, 0)},
+		{name: "birth 10y-1s", profile: ProfileBirth, bundle: prodBundle, na: nb.Add(10 * 365 * 24 * time.Hour).Add(-time.Second), wantErr: true},
+		{name: "birth exact 10y", profile: ProfileBirth, bundle: prodBundle, na: nb.Add(10 * 365 * 24 * time.Hour)},
 		{name: "birth exact 20y", profile: ProfileBirth, bundle: prodBundle, na: nb.AddDate(20, 0, 0)},
 		{name: "birth 20y+1s", profile: ProfileBirth, bundle: prodBundle, na: nb.AddDate(20, 0, 0).Add(time.Second), wantErr: true},
 		{name: "op prod 1y-1s", profile: ProfileOperational, bundle: prodBundle, na: nb.AddDate(1, 0, 0).Add(-time.Second), wantErr: true},

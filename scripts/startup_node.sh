@@ -28,6 +28,7 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
 fi
 
 mkdir -p /run/olg
+chmod 0700 /run/olg 2>/dev/null || true
 exec 9>"/run/olg/orchestrator.lock"
 if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
   log_error "FATAL: Another orchestrator or factory reset operation holds /run/olg/orchestrator.lock."

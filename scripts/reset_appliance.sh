@@ -30,6 +30,7 @@ fi
 
 # 1. Establish reset-in-progress / reboot-required marker BEFORE modifying any files.
 mkdir -p "${TARGET_ROOT}/run/olg"
+chmod 0700 "${TARGET_ROOT}/run/olg" 2>/dev/null || true
 printf 'factory-reset\n' > "${TARGET_ROOT}/run/olg/reboot-required"
 
 # 2. Serialize against startup_node.sh orchestrator execution.

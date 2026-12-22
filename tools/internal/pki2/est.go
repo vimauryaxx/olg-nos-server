@@ -326,9 +326,15 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 	}
 
 	// 1. Download candidate intermediate chain from /cacerts (never promoted to root).
-	caIntermediates, err := fetchCACerts(ctx, baseURL, httpClient)
-	if err != nil {
-		return nil, err
+	// If /cacerts returns 401/403 under Birth mTLS (e.g. server requires operational role on /cacerts),
+	// defer /cacerts until immediately after /simpleenroll and authenticate with the issued operational cert.
+	deferCACerts := false
+	caIntermediates, caErr := fetchCACerts(ctx, baseURL, httpClient)
+	if caErr != nil {
+		if !isESTAuthDenied(caErr) {
+			return nil, caErr
+		}
+		deferCACerts = true
 	}
 
 	// 2. Generate fresh operational ECDSA P-256 keypair and PKCS#10 CSR.
@@ -356,6 +362,13 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 	leaf, intermediates := splitLeafAndIntermediates(issuedCerts, serial, caIntermediates)
 	if leaf == nil {
 		return nil, errors.New("est: enrollment response did not contain a leaf end-entity certificate")
+	}
+	if deferCACerts {
+		caIntermediates, err = fetchCACertsWithOperationalTLS(ctx, baseURL, serverRoots, opts.HTTPTimeout, leaf, intermediates, opKey)
+		if err != nil {
+			return nil, err
+		}
+		leaf, intermediates = splitLeafAndIntermediates(issuedCerts, serial, caIntermediates)
 	}
 
 	opTrust := pinnedOpTrust
@@ -658,6 +671,47 @@ func postESTEnrollOnce(
 		return nil, fmt.Errorf("est: decode %s payload: %w", endpoint, err)
 	}
 	return ParsePKCS7CertsOnly(der)
+}
+
+func isESTAuthDenied(err error) bool {
+	var httpErr *ESTHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden
+	}
+	return false
+}
+
+func fetchCACertsWithOperationalTLS(
+	ctx context.Context,
+	baseURL string,
+	serverRoots *x509.CertPool,
+	timeout time.Duration,
+	leaf *x509.Certificate,
+	intermediates []*x509.Certificate,
+	opKey crypto.Signer,
+) ([]*x509.Certificate, error) {
+	chain := make([][]byte, 0, 1+len(intermediates))
+	chain = append(chain, leaf.Raw)
+	for _, ic := range intermediates {
+		if ic != nil {
+			chain = append(chain, ic.Raw)
+		}
+	}
+	opClient := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    serverRoots,
+				Certificates: []tls.Certificate{{
+					Certificate: chain,
+					PrivateKey:  opKey,
+					Leaf:        leaf,
+				}},
+			},
+		},
+	}
+	return fetchCACerts(ctx, baseURL, opClient)
 }
 
 func splitLeafAndIntermediates(

@@ -1709,8 +1709,19 @@ exit 1
 		},
 	}
 
-	// 2a. Reuse rejected when docker inspect fails/times out/blank.
+	// 2a. Reuse rejected when docker inspect fails/times out/blank: must revoke auth AND invoke VerifyIsolation.
 	for _, badMode := range []string{"fail", "timeout", "blank"} {
+		_ = saveUCentralAuthRecord(authPath, UCentralAuthRecord{
+			BootID:                "boot-1",
+			ExecutionID:           "exec-1",
+			Serial:                f.serial,
+			CredentialFingerprint: fp,
+			CredentialGeneration:  gen,
+			Image:                 DefaultUCentralImage,
+			ImageID:               "sha256:expected-image",
+			ContainerID:           "cid-real-123",
+		})
+		beforeIso := isoCalls.Load()
 		_ = os.WriteFile(modeFile, []byte(badMode), 0o644)
 		done, _, _, stepErr := RunLifecycleStep(context.Background(), opts, 0)
 		if done || stepErr == nil {
@@ -1719,9 +1730,16 @@ exit 1
 		if rec := f.readCloudState(t); rec.State == CloudStateUCentralStarted {
 			t.Fatalf("mode %s: must not publish UCENTRAL_STARTED", badMode)
 		}
+		if _, statErr := os.Stat(authPath); !os.IsNotExist(statErr) {
+			t.Fatalf("mode %s: expected auth record to be revoked on initial inspect failure, got err=%v", badMode, statErr)
+		}
+		if isoCalls.Load() != beforeIso+1 {
+			t.Fatalf("mode %s: expected VerifyIsolation containment call on initial inspect failure (before=%d, after=%d)", badMode, beforeIso, isoCalls.Load())
+		}
 	}
 
-	// 2b. Missing Image in auth record -> reuse rejected, triggers isolation+start, and post-start inspect fails on bad mode.
+	// 2b. Missing Image in auth record -> reuse rejected, triggers isolation+start, and post-start inspect fails on mismatch:
+	// must revoke auth AND invoke VerifyIsolation to stop the unverified container.
 	_ = saveUCentralAuthRecord(authPath, UCentralAuthRecord{
 		BootID:                "boot-1",
 		ExecutionID:           "exec-1",
@@ -1733,12 +1751,16 @@ exit 1
 		ContainerID:           "cid-real-123",
 	})
 	_ = os.WriteFile(modeFile, []byte("mismatch"), 0o644)
+	beforePostIso := isoCalls.Load()
 	done, _, _, stepErr := RunLifecycleStep(context.Background(), opts, 0)
 	if done || stepErr == nil {
 		t.Fatalf("expected post-start mismatch rejection, got done=%v err=%v", done, stepErr)
 	}
 	if _, statErr := os.Stat(authPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected auth record to be withheld on post-start image mismatch, got err=%v", statErr)
+	}
+	if isoCalls.Load() != beforePostIso+2 {
+		t.Fatalf("expected both pre-start and post-start VerifyIsolation containment calls (before=%d, after=%d)", beforePostIso, isoCalls.Load())
 	}
 	if rec := f.readCloudState(t); rec.State != CloudStateCredentialsReady || rec.ContainerState != "START_FAILED" {
 		t.Fatalf("expected CREDENTIALS_READY/START_FAILED on post-start mismatch, got %+v", rec)

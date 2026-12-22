@@ -376,6 +376,8 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 	// Option B: Inspect actual ucentral-client container state before touching it.
 	containerState, inspectErr := opts.InspectUCentral(ctx, composeFile)
 	if inspectErr != nil {
+		_ = os.Remove(opts.UCentralAuthPath)
+		_ = opts.VerifyIsolation(ctx, composeFile)
 		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
 		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
 			State:     CloudStateIsolationFailure,
@@ -395,6 +397,8 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 		curFP, curGen := computeOperationalFingerprint(deviceDir)
 		expectedImageID, idErr := opts.ExpectedImageID(ctx, ucentralImage)
 		if idErr != nil {
+			_ = os.Remove(opts.UCentralAuthPath)
+			_ = opts.VerifyIsolation(ctx, composeFile)
 			backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
 			_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
 				State:     CloudStateIsolationFailure,
@@ -775,6 +779,7 @@ func activateAuthorizedUCentral(
 	imgMismatch := st != nil && st.Running && (obsImg == "" || obsImg != ucentralImage || (expectedImageID != "" && (obsImgID == "" || obsImgID != expectedImageID)))
 	if iErr != nil || idErr != nil || st == nil || !st.Running || strings.TrimSpace(st.ContainerID) == "" || imgMismatch {
 		_ = os.Remove(opts.UCentralAuthPath)
+		isoErr := opts.VerifyIsolation(ctx, composeFile)
 		var reason string
 		var retErr error
 		if iErr != nil {
@@ -792,6 +797,9 @@ func activateAuthorizedUCentral(
 		} else {
 			reason = fmt.Sprintf("ucentral-client image mismatch after start (observed=%q/%q, expected=%q/%q)", obsImg, obsImgID, ucentralImage, expectedImageID)
 			retErr = errors.New(reason)
+		}
+		if isoErr != nil {
+			reason = fmt.Sprintf("%s; containment failed: %v", reason, isoErr)
 		}
 		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
 		curNow := opts.Now().UTC()

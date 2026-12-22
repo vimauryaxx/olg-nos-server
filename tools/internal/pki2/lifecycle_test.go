@@ -1534,12 +1534,12 @@ func TestLifecyclePostStartInspectFailureRetainsCredentialsReadyAndRetriesWithou
 				return &UCentralContainerState{Running: false}, nil
 			case 5:
 				// After start 3: running, but missing container ID.
-				return &UCentralContainerState{Running: true, ContainerID: ""}, nil
+				return &UCentralContainerState{Running: true, ContainerID: "", Image: DefaultUCentralImage}, nil
 			case 6:
 				// Before retry 4: not running.
 				return &UCentralContainerState{Running: false}, nil
 			default:
-				return &UCentralContainerState{Running: true, ContainerID: "cid-healthy"}, nil
+				return &UCentralContainerState{Running: true, ContainerID: "cid-healthy", Image: DefaultUCentralImage}, nil
 			}
 		},
 	}
@@ -1581,5 +1581,184 @@ func TestLifecyclePostStartInspectFailureRetainsCredentialsReadyAndRetriesWithou
 	}
 	if estPosts.Load() != 1 {
 		t.Fatalf("expected exactly 1 EST /simpleenroll request across activation retries, got %d", estPosts.Load())
+	}
+}
+
+func TestInspectDockerUCentralAndImageIDVerification(t *testing.T) {
+	// 1. Exercise inspectDockerUCentral directly with a mocked docker binary in PATH.
+	binDir := t.TempDir()
+	composeFile := filepath.Join(t.TempDir(), "docker-compose.yml")
+	_ = os.WriteFile(composeFile, []byte("services:\n  ucentral-client:\n    image: ucentral-client:latest\n"), 0o644)
+
+	modeFile := filepath.Join(t.TempDir(), "docker-mode")
+	dockerScript := `#!/bin/sh
+mode=$(cat "` + modeFile + `")
+if [ "$1" = "compose" ]; then
+  echo "cid-real-123"
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  case "$mode" in
+    fail)
+      echo "boom" >&2
+      exit 1
+      ;;
+    timeout)
+      sleep 2
+      exit 0
+      ;;
+    blank)
+      printf "   \n  \n"
+      exit 0
+      ;;
+    mismatch)
+      printf "ucentral-client:latest\nsha256:other-image\n"
+      exit 0
+      ;;
+    ok)
+      printf "ucentral-client:latest\nsha256:expected-image\n"
+      exit 0
+      ;;
+  esac
+fi
+if [ "$1" = "image" ]; then
+  echo "sha256:expected-image"
+  exit 0
+fi
+exit 1
+`
+	_ = os.WriteFile(filepath.Join(binDir, "docker"), []byte(dockerScript), 0o755)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	for _, tc := range []struct {
+		mode    string
+		wantSub string
+	}{
+		{"fail", "cid-real-123"},
+		{"timeout", "cid-real-123"},
+		{"blank", "cid-real-123"},
+	} {
+		_ = os.WriteFile(modeFile, []byte(tc.mode), 0o644)
+		_, err := inspectDockerUCentral(context.Background(), composeFile, 100*time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+			t.Fatalf("mode %s: expected error mentioning %q, got %v", tc.mode, tc.wantSub, err)
+		}
+	}
+
+	_ = os.WriteFile(modeFile, []byte("ok"), 0o644)
+	st, err := inspectDockerUCentral(context.Background(), composeFile, time.Second)
+	if err != nil {
+		t.Fatalf("expected valid inspection on ok mode, got %v", err)
+	}
+	if !st.Running || st.ContainerID != "cid-real-123" || st.Image != DefaultUCentralImage || st.ImageID != "sha256:expected-image" {
+		t.Fatalf("unexpected container state: %+v", st)
+	}
+
+	// 2. Lifecycle reuse + post-start verification using real inspectDockerUCentral + inspectDockerImageID.
+	f := newLifecycleFixture(t, true, true)
+	authPath := filepath.Join(filepath.Dir(f.cloudPath), "ucentral-auth.json")
+	opKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	opCert, _, _ := newTestLeaf(t, leafSpec{
+		CN:        f.serial,
+		NotBefore: f.now.Add(-time.Hour),
+		NotAfter:  f.now.AddDate(2, 0, 0),
+		KeyUsage:  x509.KeyUsageDigitalSignature,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		SigAlg:    x509.ECDSAWithSHA256,
+		SignerKey: opKey,
+		Parent:    f.intCA,
+	})
+	opKeyDER, _ := x509.MarshalPKCS8PrivateKey(opKey)
+	if _, _, _, err := installOperationalCredentials(f.deviceDir, opCert, []*x509.Certificate{f.intCA.Cert}, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: opKeyDER})); err != nil {
+		t.Fatalf("installOperationalCredentials: %v", err)
+	}
+	fp, gen := computeOperationalFingerprint(f.deviceDir)
+	_ = saveUCentralAuthRecord(authPath, UCentralAuthRecord{
+		BootID:                "boot-1",
+		ExecutionID:           "exec-1",
+		Serial:                f.serial,
+		CredentialFingerprint: fp,
+		CredentialGeneration:  gen,
+		Image:                 DefaultUCentralImage,
+		ImageID:               "sha256:expected-image",
+		ContainerID:           "cid-real-123",
+	})
+
+	var startCalls, isoCalls, estCalls atomic.Int32
+	opts := LifecycleOptions{
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
+		CloudStatePath:     f.cloudPath,
+		RebootRequiredPath: f.rebootPath,
+		LifecycleLockPath:  f.lockPath,
+		AuthLockPath:       f.authLockPath,
+		UCentralAuthPath:   authPath,
+		ComposeFile:        composeFile,
+		HostEnvironment:    EnvProduction,
+		ReadBootID:         testBootIDReader(),
+		DockerCmdTimeout:   150 * time.Millisecond,
+		Now:                func() time.Time { return f.now },
+		VerifyIsolation:    func(context.Context, string) error { isoCalls.Add(1); return nil },
+		EnsureUCentralImg:  func(context.Context, string, string) error { return nil },
+		StartUCentral:      func(context.Context, string) error { startCalls.Add(1); return nil },
+		InspectUCentral:    func(ctx context.Context, cf string) (*UCentralContainerState, error) { return inspectDockerUCentral(ctx, cf, 150*time.Millisecond) },
+		ExpectedImageID:    func(ctx context.Context, img string) (string, error) { return inspectDockerImageID(ctx, img, 150*time.Millisecond) },
+		EnrollStep: func(context.Context, ESTClientOptions, *PendingEnrollState) (*ESTEnrollmentResult, *PendingEnrollState, error) {
+			estCalls.Add(1)
+			return nil, nil, errors.New("EST must not be called")
+		},
+	}
+
+	// 2a. Reuse rejected when docker inspect fails/times out/blank.
+	for _, badMode := range []string{"fail", "timeout", "blank"} {
+		_ = os.WriteFile(modeFile, []byte(badMode), 0o644)
+		done, _, _, stepErr := RunLifecycleStep(context.Background(), opts, 0)
+		if done || stepErr == nil {
+			t.Fatalf("mode %s: expected reuse rejection, got done=%v err=%v", badMode, done, stepErr)
+		}
+		if rec := f.readCloudState(t); rec.State == CloudStateUCentralStarted {
+			t.Fatalf("mode %s: must not publish UCENTRAL_STARTED", badMode)
+		}
+	}
+
+	// 2b. Missing Image in auth record -> reuse rejected, triggers isolation+start, and post-start inspect fails on bad mode.
+	_ = saveUCentralAuthRecord(authPath, UCentralAuthRecord{
+		BootID:                "boot-1",
+		ExecutionID:           "exec-1",
+		Serial:                f.serial,
+		CredentialFingerprint: fp,
+		CredentialGeneration:  gen,
+		Image:                 "",
+		ImageID:               "sha256:expected-image",
+		ContainerID:           "cid-real-123",
+	})
+	_ = os.WriteFile(modeFile, []byte("mismatch"), 0o644)
+	done, _, _, stepErr := RunLifecycleStep(context.Background(), opts, 0)
+	if done || stepErr == nil {
+		t.Fatalf("expected post-start mismatch rejection, got done=%v err=%v", done, stepErr)
+	}
+	if _, statErr := os.Stat(authPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected auth record to be withheld on post-start image mismatch, got err=%v", statErr)
+	}
+	if rec := f.readCloudState(t); rec.State != CloudStateCredentialsReady || rec.ContainerState != "START_FAILED" {
+		t.Fatalf("expected CREDENTIALS_READY/START_FAILED on post-start mismatch, got %+v", rec)
+	}
+
+	// 2c. Recover to ok mode -> post-start succeeds, writes auth record with ImageID, and next step takes no-op reuse path.
+	_ = os.WriteFile(modeFile, []byte("ok"), 0o644)
+	done, _, _, stepErr = RunLifecycleStep(context.Background(), opts, 0)
+	if !done || stepErr != nil {
+		t.Fatalf("expected recovery to UCENTRAL_STARTED, got done=%v err=%v", done, stepErr)
+	}
+	prevStarts := startCalls.Load()
+	prevIso := isoCalls.Load()
+
+	// No-op reuse path: 0 extra starts, 0 extra isolation, 0 EST calls.
+	done, _, _, stepErr = RunLifecycleStep(context.Background(), opts, 0)
+	if !done || stepErr != nil {
+		t.Fatalf("expected no-op reuse to succeed, got done=%v err=%v", done, stepErr)
+	}
+	if startCalls.Load() != prevStarts || isoCalls.Load() != prevIso || estCalls.Load() != 0 {
+		t.Fatalf("expected 0 restarts/isolation/EST on no-op reuse, got starts=%d->%d iso=%d->%d est=%d", prevStarts, startCalls.Load(), prevIso, isoCalls.Load(), estCalls.Load())
 	}
 }

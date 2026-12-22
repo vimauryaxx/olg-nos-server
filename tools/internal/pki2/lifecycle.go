@@ -101,6 +101,7 @@ type UCentralContainerState struct {
 	Running     bool   `json:"running"`
 	ContainerID string `json:"container_id,omitempty"`
 	Image       string `json:"image,omitempty"`
+	ImageID     string `json:"image_id,omitempty"`
 }
 
 // UCentralAuthRecord binds an active ucentral-client container to the verified boot,
@@ -112,6 +113,7 @@ type UCentralAuthRecord struct {
 	CredentialFingerprint string `json:"credential_fingerprint"`
 	CredentialGeneration  string `json:"credential_generation,omitempty"`
 	Image                 string `json:"image"`
+	ImageID               string `json:"image_id,omitempty"`
 	ContainerID           string `json:"container_id,omitempty"`
 	UpdatedAt             string `json:"updated_at"`
 }
@@ -163,6 +165,7 @@ type LifecycleOptions struct {
 	ReadBootID        func() (string, error)
 	VerifyIsolation   func(ctx context.Context, composeFile string) error
 	InspectUCentral   func(ctx context.Context, composeFile string) (*UCentralContainerState, error)
+	ExpectedImageID   func(ctx context.Context, image string) (string, error)
 	EnsureUCentralImg func(ctx context.Context, image, cacheDir string) error
 	StartUCentral     func(ctx context.Context, composeFile string) error
 	VerifyOperational func(opts OperationalVerificationOptions) (*OperationalVerificationResult, error)
@@ -241,13 +244,32 @@ func (o LifecycleOptions) withDefaults() LifecycleOptions {
 			}
 			o.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
 				if started {
-					return &UCentralContainerState{Running: true, ContainerID: "mock-ucentral-id"}, nil
+					return &UCentralContainerState{
+						Running:     true,
+						ContainerID: "mock-ucentral-id",
+						Image:       DefaultUCentralImage,
+						ImageID:     "sha256:mock-ucentral-image-id",
+					}, nil
 				}
 				return &UCentralContainerState{Running: false}, nil
+			}
+			if o.ExpectedImageID == nil {
+				o.ExpectedImageID = func(context.Context, string) (string, error) {
+					return "sha256:mock-ucentral-image-id", nil
+				}
 			}
 		} else {
 			o.InspectUCentral = func(ctx context.Context, composeFile string) (*UCentralContainerState, error) {
 				return inspectDockerUCentral(ctx, composeFile, o.DockerCmdTimeout)
+			}
+		}
+	}
+	if o.ExpectedImageID == nil {
+		if o.StartUCentral != nil {
+			o.ExpectedImageID = func(context.Context, string) (string, error) { return "", nil }
+		} else {
+			o.ExpectedImageID = func(ctx context.Context, image string) (string, error) {
+				return inspectDockerImageID(ctx, image, o.DockerCmdTimeout)
 			}
 		}
 	}
@@ -371,13 +393,39 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 		// Container is already running: preserve it ONLY if runtime auth + credentials + image match.
 		authRec, authErr := loadUCentralAuthRecord(opts.UCentralAuthPath)
 		curFP, curGen := computeOperationalFingerprint(deviceDir)
+		expectedImageID, idErr := opts.ExpectedImageID(ctx, ucentralImage)
+		if idErr != nil {
+			backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
+			_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+				State:     CloudStateIsolationFailure,
+				Serial:    bootCtx.Serial,
+				LastError: fmt.Sprintf("ISOLATION_FAILURE: inspect expected image %q: %v", ucentralImage, idErr),
+				NextRetry: now.Add(backoff).Format(time.RFC3339),
+				Attempt:   failureAttempt + 1,
+				UpdatedAt: now.Format(time.RFC3339),
+			})
+			return false, backoff, failureAttempt + 1, idErr
+		}
+		imageMatches := strings.TrimSpace(authRecImage(authRec)) != "" &&
+			strings.TrimSpace(containerState.Image) != "" &&
+			strings.TrimSpace(authRecImage(authRec)) == ucentralImage &&
+			strings.TrimSpace(containerState.Image) == ucentralImage
+		if imageMatches && expectedImageID != "" {
+			imageMatches = strings.TrimSpace(authRec.ImageID) != "" &&
+				strings.TrimSpace(containerState.ImageID) != "" &&
+				strings.TrimSpace(authRec.ImageID) == expectedImageID &&
+				strings.TrimSpace(containerState.ImageID) == expectedImageID
+		} else if imageMatches && (strings.TrimSpace(authRec.ImageID) != "" || strings.TrimSpace(containerState.ImageID) != "") {
+			imageMatches = strings.TrimSpace(authRec.ImageID) != "" &&
+				strings.TrimSpace(containerState.ImageID) != "" &&
+				strings.TrimSpace(authRec.ImageID) == strings.TrimSpace(containerState.ImageID)
+		}
 		if credsValid && authErr == nil &&
 			authRec.BootID == bootCtx.BootID &&
 			authRec.ExecutionID == expectedExecID &&
 			authRec.Serial == bootCtx.Serial &&
 			authRec.ContainerID == containerState.ContainerID &&
-			(authRec.Image == "" || containerState.Image == "" || authRec.Image == containerState.Image) &&
-			(authRec.Image == "" || authRec.Image == ucentralImage) &&
+			imageMatches &&
 			authRec.CredentialFingerprint == curFP &&
 			authRec.CredentialGeneration == curGen {
 			_ = os.Remove(filepath.Join(deviceDir, PendingEnrollFileName))
@@ -717,18 +765,32 @@ func activateAuthorizedUCentral(
 	}
 
 	st, iErr := opts.InspectUCentral(ctx, composeFile)
-	if iErr != nil || st == nil || !st.Running || strings.TrimSpace(st.ContainerID) == "" {
+	expectedImageID, idErr := opts.ExpectedImageID(ctx, ucentralImage)
+	obsImg := ""
+	obsImgID := ""
+	if st != nil {
+		obsImg = strings.TrimSpace(st.Image)
+		obsImgID = strings.TrimSpace(st.ImageID)
+	}
+	imgMismatch := st != nil && st.Running && (obsImg == "" || obsImg != ucentralImage || (expectedImageID != "" && (obsImgID == "" || obsImgID != expectedImageID)))
+	if iErr != nil || idErr != nil || st == nil || !st.Running || strings.TrimSpace(st.ContainerID) == "" || imgMismatch {
 		_ = os.Remove(opts.UCentralAuthPath)
 		var reason string
 		var retErr error
 		if iErr != nil {
 			reason = fmt.Sprintf("inspect ucentral-client after start: %v", iErr)
 			retErr = iErr
+		} else if idErr != nil {
+			reason = fmt.Sprintf("inspect expected ucentral-client image %q: %v", ucentralImage, idErr)
+			retErr = idErr
 		} else if st == nil || !st.Running {
 			reason = "ucentral-client container not running after start"
 			retErr = errors.New(reason)
-		} else {
+		} else if strings.TrimSpace(st.ContainerID) == "" {
 			reason = "ucentral-client container ID unavailable after start"
+			retErr = errors.New(reason)
+		} else {
+			reason = fmt.Sprintf("ucentral-client image mismatch after start (observed=%q/%q, expected=%q/%q)", obsImg, obsImgID, ucentralImage, expectedImageID)
 			retErr = errors.New(reason)
 		}
 		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
@@ -754,7 +816,8 @@ func activateAuthorizedUCentral(
 		Serial:                bootCtx.Serial,
 		CredentialFingerprint: fp,
 		CredentialGeneration:  gen,
-		Image:                 ucentralImage,
+		Image:                 obsImg,
+		ImageID:               obsImgID,
 		ContainerID:           containerID,
 		UpdatedAt:             opts.Now().UTC().Format(time.RFC3339),
 	})
@@ -1119,17 +1182,52 @@ func inspectDockerUCentral(ctx context.Context, composeFile string, cmdTimeout t
 		cid = strings.TrimSpace(cid[:idx])
 	}
 	inspCtx, cancelInsp := context.WithTimeout(ctx, cmdTimeout)
-	imgOut, inspErr := exec.CommandContext(inspCtx, "docker", "inspect", "--format", "{{.Config.Image}}", cid).Output()
+	imgOut, inspErr := exec.CommandContext(inspCtx, "docker", "inspect", "--format", "{{.Config.Image}}\n{{.Image}}", cid).Output()
 	cancelInsp()
-	img := ""
-	if inspErr == nil {
-		img = strings.TrimSpace(string(imgOut))
+	if inspErr != nil {
+		return nil, fmt.Errorf("docker inspect ucentral-client container %s failed: %w", cid, inspErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(imgOut)), "\n")
+	var img, imgID string
+	if len(lines) >= 1 {
+		img = strings.TrimSpace(lines[0])
+	}
+	if len(lines) >= 2 {
+		imgID = strings.TrimSpace(lines[1])
+	}
+	if img == "" || imgID == "" {
+		return nil, fmt.Errorf("docker inspect ucentral-client container %s returned incomplete image identity (image=%q, image_id=%q)", cid, img, imgID)
 	}
 	return &UCentralContainerState{
 		Running:     true,
 		ContainerID: cid,
 		Image:       img,
+		ImageID:     imgID,
 	}, nil
+}
+
+func inspectDockerImageID(ctx context.Context, image string, cmdTimeout time.Duration) (string, error) {
+	if strings.TrimSpace(image) == "" {
+		return "", errors.New("image name is empty")
+	}
+	inspCtx, cancelInsp := context.WithTimeout(ctx, cmdTimeout)
+	out, err := exec.CommandContext(inspCtx, "docker", "image", "inspect", "--format", "{{.Id}}", image).Output()
+	cancelInsp()
+	if err != nil {
+		return "", fmt.Errorf("docker image inspect %q failed: %w", image, err)
+	}
+	id := strings.TrimSpace(string(out))
+	if id == "" {
+		return "", fmt.Errorf("docker image inspect %q returned empty image ID", image)
+	}
+	return id, nil
+}
+
+func authRecImage(rec *UCentralAuthRecord) string {
+	if rec == nil {
+		return ""
+	}
+	return rec.Image
 }
 
 func loadUCentralAuthRecord(path string) (*UCentralAuthRecord, error) {

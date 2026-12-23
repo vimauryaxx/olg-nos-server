@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/routerarchitects/olg-ubuntu-orchestrator/tools/internal/pki2"
 )
@@ -62,12 +63,16 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 		return runLifecycleMode(*estURL, *hostCfgPath, *factoryDir, *deviceCertsDir, *operationalCA, *bootContextPath, *localStatePath, *cloudStatePath, *rebootReqPath, *lifecycleLockPath, *composeFile, *envFlag, *skipEgress, stderr)
 	case "status":
 		return runStatusMode(*localStatePath, *cloudStatePath, *output, stdout, stderr)
+	case "check-expiry":
+		return runCheckExpiryMode(*estURL, *hostCfgPath, *factoryDir, *deviceCertsDir, *operationalCA, *envFlag, *skipEgress, *output, stdout, stderr)
+	case "recover-rotation":
+		return runRecoverRotationMode(*deviceCertsDir, stdout, stderr)
 	case "verify-factory":
 	case "":
-		fmt.Fprintln(stderr, "pki2_client: --mode is required (supported: verify-factory, verify-operational, validate-config, enroll, reenroll, lifecycle, status)")
+		fmt.Fprintln(stderr, "pki2_client: --mode is required (supported: verify-factory, verify-operational, validate-config, enroll, reenroll, lifecycle, status, check-expiry, recover-rotation)")
 		return 2
 	default:
-		fmt.Fprintf(stderr, "pki2_client: unsupported mode %q (supported: verify-factory, verify-operational, validate-config, enroll, reenroll, lifecycle, status)\n", *mode)
+		fmt.Fprintf(stderr, "pki2_client: unsupported mode %q (supported: verify-factory, verify-operational, validate-config, enroll, reenroll, lifecycle, status, check-expiry, recover-rotation)\n", *mode)
 		return 2
 	}
 
@@ -346,6 +351,58 @@ func runStatusMode(localStatePath, cloudStatePath, output string, stdout, stderr
 	default:
 		fmt.Fprintf(stderr, "pki2_client: unsupported --output format %q\n", output)
 		return 2
+	}
+	return 0
+}
+
+func runCheckExpiryMode(estURL, hostCfgPath, factoryDir, deviceCertsDir, operationalCA, envFlag string, skipEgress bool, output string, stdout, stderr io.Writer) int {
+	effectiveEnv, err := resolveEffectiveEnvironment(hostCfgPath, envFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", pki2.ErrCodeEnvironmentMismatch, err)
+		return 1
+	}
+	exp, err := pki2.CheckOperationalExpiry(deviceCertsDir, effectiveEnv, time.Now().UTC())
+	if err != nil {
+		fmt.Fprintf(stderr, "pki2_client: check-expiry: %v\n", err)
+		return 1
+	}
+	if !exp.NeedsRenewal {
+		if strings.EqualFold(strings.TrimSpace(output), "json") {
+			_ = json.NewEncoder(stdout).Encode(exp)
+		} else {
+			fmt.Fprintf(stdout, "OK: operational certificate valid until %s (%s remaining)\n", exp.NotAfter, exp.Remaining.Round(time.Second))
+		}
+		return 0
+	}
+	journal, err := pki2.RotateOperationalCredentials(context.Background(), pki2.RenewalOptions{
+		ESTURL:            estURL,
+		HostConfigPath:    hostCfgPath,
+		FactoryDir:        factoryDir,
+		DeviceCertsDir:    deviceCertsDir,
+		OperationalCAPath: operationalCA,
+		HostEnvironment:   effectiveEnv,
+		SkipEgressCheck:   skipEgress,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "pki2_client: rotation failed: %v\n", err)
+		return 1
+	}
+	if strings.EqualFold(strings.TrimSpace(output), "json") {
+		_ = json.NewEncoder(stdout).Encode(journal)
+	} else {
+		fmt.Fprintf(stdout, "ROTATED: generation=%s state=%s\n", journal.Generation, journal.State)
+	}
+	return 0
+}
+
+func runRecoverRotationMode(deviceCertsDir string, stdout, stderr io.Writer) int {
+	journal, err := pki2.RecoverPendingRotation(pki2.DefaultJournalPath, deviceCertsDir, time.Now().UTC())
+	if err != nil {
+		fmt.Fprintf(stderr, "pki2_client: recover-rotation: %v\n", err)
+		return 1
+	}
+	if journal != nil {
+		fmt.Fprintf(stdout, "Rotation journal state: %s (generation=%s)\n", journal.State, journal.Generation)
 	}
 	return 0
 }

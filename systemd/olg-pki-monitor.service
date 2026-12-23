@@ -1,0 +1,8 @@
+[Unit]
+Description=OpenLAN Gateway (OLG) PKI 2.0 Operational Certificate Expiry Monitor
+After=olg-orchestrator.service olg-pki2.service
+Wants=olg-orchestrator.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/olg/tools/pki2_client --mode check-expiry

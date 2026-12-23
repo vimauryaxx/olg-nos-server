@@ -255,17 +255,24 @@ if [ ! -f /target/opt/olg/systemd/olg-pki2.service ]; then
   echo "FATAL: PKI lifecycle service /target/opt/olg/systemd/olg-pki2.service not found." | tee -a "$INSTALL_LOG" >&2
   exit 1
 fi
+if [ ! -f /target/opt/olg/systemd/olg-pki2-discovery.service ]; then
+  echo "FATAL: PKI discovery service /target/opt/olg/systemd/olg-pki2-discovery.service not found." | tee -a "$INSTALL_LOG" >&2
+  exit 1
+fi
 
 echo "=== [$(date -u)] Installing and enabling core systemd services ===" >> "$INSTALL_LOG"
 cp -f /target/opt/olg/systemd/olg-orchestrator.service /target/etc/systemd/system/olg-orchestrator.service
 cp -f /target/opt/olg/systemd/olg-pki2.service /target/etc/systemd/system/olg-pki2.service
+cp -f /target/opt/olg/systemd/olg-pki2-discovery.service /target/etc/systemd/system/olg-pki2-discovery.service
+[ -f /target/opt/olg/systemd/olg-pki-monitor.service ] && cp -f /target/opt/olg/systemd/olg-pki-monitor.service /target/etc/systemd/system/olg-pki-monitor.service
+[ -f /target/opt/olg/systemd/olg-pki-monitor.timer ] && cp -f /target/opt/olg/systemd/olg-pki-monitor.timer /target/etc/systemd/system/olg-pki-monitor.timer
 
 if ! chroot /target systemctl daemon-reload >> "$INSTALL_LOG" 2>&1; then
   echo "FATAL: Failed to execute systemctl daemon-reload" | tee -a "$INSTALL_LOG" >&2
   exit 1
 fi
 
-CRITICAL_SERVICES=(docker.service libvirtd.service libvirtd.socket olg-orchestrator.service olg-pki2.service)
+CRITICAL_SERVICES=(docker.service libvirtd.service libvirtd.socket olg-orchestrator.service olg-pki2.service olg-pki2-discovery.service olg-pki-monitor.timer)
 for svc in "${CRITICAL_SERVICES[@]}"; do
   echo "Enabling critical service: $svc..." >> "$INSTALL_LOG"
   if ! chroot /target systemctl enable "$svc" >> "$INSTALL_LOG" 2>&1; then

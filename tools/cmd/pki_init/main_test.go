@@ -183,6 +183,9 @@ func TestStateSubjectPermissionsAndReplyInbox(t *testing.T) {
 	checkMatrix("vyos_agent", "Publish", vyosClaims.Permissions.Pub.Allow, []authCase{
 		{"state.vyos", true},
 		{"_INBOX.reply123", true},
+		{"$KV.discovery_state.wan_dhcp", true},
+		{"$KV.discovery_state.other", false},
+		{"$KV.cfg_desired.desired.vyos", false},
 		{"state.get.vyos", false},
 		{"state.vyos.extra", false},
 		{"state", false},
@@ -195,6 +198,21 @@ func TestStateSubjectPermissionsAndReplyInbox(t *testing.T) {
 		{"state.get", false},
 		{"state.get.vyos.extra", false},
 		{"state.", false},
+	})
+
+	discoveryClaims := decodeCredsClaims(t, filepath.Join(clientDir, "discovery.creds"))
+	if discoveryClaims.Name != "pki2_discovery" {
+		t.Fatalf("expected discovery.creds user pki2_discovery, got %q", discoveryClaims.Name)
+	}
+	checkMatrix("pki2_discovery", "Subscribe", discoveryClaims.Permissions.Sub.Allow, []authCase{
+		{"$KV.discovery_state.wan_dhcp", true},
+		{"_INBOX.reply123", true},
+		{"$KV.cfg_desired.desired.vyos", false},
+	})
+	checkMatrix("pki2_discovery", "Publish", discoveryClaims.Permissions.Pub.Allow, []authCase{
+		{"$KV.discovery_state.wan_dhcp", false},
+		{"$JS.API.STREAM.INFO.KV_discovery_state", true},
+		{"_INBOX.reply123", true},
 	})
 }
 

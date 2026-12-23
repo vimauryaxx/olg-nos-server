@@ -1312,6 +1312,11 @@ func isResetActive(rebootRequiredPath string) bool {
 	return err == nil
 }
 
+// LoadBootPKI2Context reads and parses the boot PKI 2.0 handoff context JSON file.
+func LoadBootPKI2Context(path string) (*BootPKI2Context, error) {
+	return loadBootPKI2Context(path)
+}
+
 func loadBootPKI2Context(path string) (*BootPKI2Context, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {

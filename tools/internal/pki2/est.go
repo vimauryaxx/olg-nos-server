@@ -298,11 +298,10 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 		return nil, err
 	}
 
-	// EST server TLS trust uses birth.ca exclusively (not operational_roots.ca).
-	serverRoots := x509.NewCertPool()
-	for _, c := range birthCA.Certificates {
-		serverRoots.AddCert(c)
-	}
+	// Explicit EST server TLS trust policy: accept system WebPKI roots (e.g., Let's Encrypt)
+	// and birth.ca (for private factory-PKI EST servers), while excluding operational_roots.ca
+	// from EST server TLS authentication.
+	serverRoots := buildESTServerTrustPool(birthCA)
 	if opts.ExtraRootCAs != nil {
 		// Note: ExtraRootCAs is only supplied by unit tests using httptest.NewTLSServer.
 		serverRoots = opts.ExtraRootCAs
@@ -681,6 +680,19 @@ func isESTAuthDenied(err error) bool {
 	return false
 }
 
+func buildESTServerTrustPool(birthCA *TrustBundle) *x509.CertPool {
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if birthCA != nil {
+		for _, c := range birthCA.Certificates {
+			pool.AddCert(c)
+		}
+	}
+	return pool
+}
+
 func fetchCACertsWithOperationalTLS(
 	ctx context.Context,
 	baseURL string,
@@ -730,12 +742,12 @@ func splitLeafAndIntermediates(
 			leaf = c
 			continue
 		}
-		if c.IsCA {
+		if isTrustedCACert(c) {
 			ints = append(ints, c)
 		}
 	}
 	for _, c := range caIntermediates {
-		if c.IsCA {
+		if isTrustedCACert(c) {
 			ints = append(ints, c)
 		}
 	}

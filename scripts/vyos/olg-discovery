@@ -1,0 +1,60 @@
+#!/bin/sh
+# VyOS dhclient exit hook for PKI 2.0 Phase 5 Cloud Discovery (REQ-OLG-DISC-05.1).
+# Install at: /etc/dhcp/dhclient-exit-hooks.d/olg-discovery
+
+if [ -z "${interface:-}" ] || [ "${interface:-}" = "lo" ] || [ "${interface:-}" = "mgmt0" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+if [ -n "${OLG_WAN_INTERFACE:-}" ] && [ "${interface:-}" != "$OLG_WAN_INTERFACE" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+case "${reason:-}" in
+    BOUND|RENEW|REBIND|EXPIRE|RELEASE)
+        ;;
+    *)
+        return 0 2>/dev/null || exit 0
+        ;;
+esac
+
+STATE_DIR="/run/olg"
+STATE_FILE="${STATE_DIR}/wan_dhcp_lease.json"
+TMP_FILE="${STATE_FILE}.tmp.$$"
+
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+
+now_ts=$(date -u +%s)
+lease_secs="${new_dhcp_lease_time:-3600}"
+case "$lease_secs" in
+    ''|*[!0-9]*) lease_secs=3600 ;;
+esac
+
+if [ "$reason" = "EXPIRE" ] || [ "$reason" = "RELEASE" ]; then
+    lease_expiry=0
+    lease_ip="${old_ip_address:-}"
+    opt138=""
+    opt224=""
+else
+    lease_expiry=$((now_ts + lease_secs))
+    lease_ip="${new_ip_address:-}"
+    opt138="${new_option_138:-${new_capwap_ac:-}}"
+    opt224="${new_option_224:-}"
+fi
+
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+cat > "$TMP_FILE" <<EOF
+{
+  "event_type": "$(json_escape "$reason")",
+  "lease_ip": "$(json_escape "$lease_ip")",
+  "lease_expiry": ${lease_expiry},
+  "option_138": "$(json_escape "$opt138")",
+  "option_224": "$(json_escape "$opt224")",
+  "timestamp": ${now_ts}
+}
+EOF
+
+mv -f "$TMP_FILE" "$STATE_FILE" 2>/dev/null || rm -f "$TMP_FILE"

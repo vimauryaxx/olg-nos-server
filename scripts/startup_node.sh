@@ -812,7 +812,7 @@ for candidate in "$TOOLS_DIR/pki_init" "$BASE_DIR/tools/pki_init"; do
   fi
 done
 
-REQUIRED_JWTS=("$JWT_DIR/operator.jwt" "$JWT_DIR/sys_account.jwt" "$JWT_DIR/olg_account.jwt" "$JWT_DIR/orchestrator.creds" "$CLIENT_DIR/ucentral.creds" "$GUEST_SECRETS_DIR/vyos_agent.creds" "$CONFIG_DIR/resolver.conf")
+REQUIRED_JWTS=("$JWT_DIR/operator.jwt" "$JWT_DIR/sys_account.jwt" "$JWT_DIR/olg_account.jwt" "$JWT_DIR/orchestrator.creds" "$CLIENT_DIR/ucentral.creds" "$CLIENT_DIR/discovery.creds" "$GUEST_SECRETS_DIR/vyos_agent.creds" "$CONFIG_DIR/resolver.conf")
 NATS_CREDS_RECONCILE="false"
 
 for jwt_file in "${REQUIRED_JWTS[@]}"; do
@@ -1068,6 +1068,16 @@ if ! "$KV_INIT_BIN" \
     --payload "$INITIAL_STATE_JSON" \
     "$SEED_FLAG"; then
   log_error "Failed to seed baseline declarative state into NATS KV bucket 'cfg_desired'."
+  exit 1
+fi
+
+if ! "$KV_INIT_BIN" \
+    --server "tls://127.0.0.1:4222" \
+    --creds "$JWT_DIR/orchestrator.creds" \
+    --ca "$CERTS_DIR/ca.crt" \
+    --bucket "discovery_state" \
+    --ensure-bucket; then
+  log_error "Failed to provision NATS KV bucket 'discovery_state'."
   exit 1
 fi
 log_info "VyOS declarative state seeded into NATS KV [OK]."

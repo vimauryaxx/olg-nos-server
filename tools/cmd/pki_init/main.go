@@ -42,6 +42,7 @@ var (
 		"logs.>",
 		"health.>",
 		"result.>",
+		"$KV.discovery_state.wan_dhcp",
 		"$JS.API.STREAM.INFO.KV_cfg_desired",
 		"$JS.API.DIRECT.GET.KV_cfg_desired.>",
 		"$JS.API.CONSUMER.CREATE.KV_cfg_desired.>",
@@ -49,6 +50,9 @@ var (
 		"$JS.API.CONSUMER.MSG.NEXT.KV_cfg_desired.>",
 		"$JS.API.CONSUMER.DELETE.KV_cfg_desired.>",
 		"$JS.ACK.KV_cfg_desired.>",
+		"$JS.API.STREAM.INFO.KV_discovery_state",
+		"$JS.API.DIRECT.GET.KV_discovery_state.>",
+		"$JS.ACK.KV_discovery_state.>",
 		"_INBOX.>",
 	}
 	vyosSubAllow = []string{
@@ -58,6 +62,21 @@ var (
 		"state.get.*",
 		"capabilities.get.>",
 		"$KV.cfg_desired.>",
+		"_INBOX.>",
+	}
+
+	discoveryPubAllow = []string{
+		"$JS.API.STREAM.INFO.KV_discovery_state",
+		"$JS.API.DIRECT.GET.KV_discovery_state.>",
+		"$JS.API.CONSUMER.CREATE.KV_discovery_state.>",
+		"$JS.API.CONSUMER.INFO.KV_discovery_state.>",
+		"$JS.API.CONSUMER.MSG.NEXT.KV_discovery_state.>",
+		"$JS.API.CONSUMER.DELETE.KV_discovery_state.>",
+		"$JS.ACK.KV_discovery_state.>",
+		"_INBOX.>",
+	}
+	discoverySubAllow = []string{
+		"$KV.discovery_state.>",
 		"_INBOX.>",
 	}
 )
@@ -105,6 +124,9 @@ func main() {
 					} else if claims.Name == "vyos_agent" || strings.Contains(filename, "vyos") {
 						expectedPub = vyosPubAllow
 						expectedSub = vyosSubAllow
+					} else if claims.Name == "pki2_discovery" || strings.Contains(filename, "discovery") {
+						expectedPub = discoveryPubAllow
+						expectedSub = discoverySubAllow
 					}
 				}
 			}
@@ -345,6 +367,21 @@ func run(jwtDir, clientDir, guestDir, resolverPath string) error {
 			return err
 		}
 		if err := atomicWriteFile(vyosCredsPath, vyosCreds, 0600); err != nil {
+			return err
+		}
+	}
+
+	// 4d. Host Cloud Discovery Reader User (read-only on discovery_state KV)
+	discoveryCredsPath := filepath.Join(clientDir, "discovery.creds")
+	if !isValidUserCreds(discoveryCredsPath, olgPub, discoveryPubAllow, discoverySubAllow) {
+		discoveryCreds, err := createUserCreds("pki2_discovery", olgKp, func(u *jwt.UserClaims) {
+			u.Permissions.Pub.Allow = discoveryPubAllow
+			u.Permissions.Sub.Allow = discoverySubAllow
+		})
+		if err != nil {
+			return err
+		}
+		if err := atomicWriteFile(discoveryCredsPath, discoveryCreds, 0600); err != nil {
 			return err
 		}
 	}

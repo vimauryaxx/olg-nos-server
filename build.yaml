@@ -47,6 +47,11 @@ vyos:
       patches:
         local_dir: "patches/rtty"
 
+  files:
+    - local_path: "scripts/vyos/olg-discovery"
+      dest: "/etc/dhcp/dhclient-exit-hooks.d/olg-discovery"
+      mode: "0755"
+
 # ------------------------------------------------------------------------------
 # Host Ubuntu OS Components
 # Binaries, containers and packages packaged into the air-gapped Ubuntu installer ISO
@@ -77,6 +82,12 @@ host:
       local_path: "tools/cmd/pki2_client"
       dest: "tools/pki2_client"
       build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/pki2_client"
+
+    - name: pki2_discovery
+      type: go
+      local_path: "tools/cmd/pki2_discovery"
+      dest: "tools/pki2_discovery"
+      build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/pki2_discovery"
 
   containers:
     - name: ucentral-client

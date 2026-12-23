@@ -23,17 +23,18 @@ func main() {
 	payloadFile := flag.String("payload", "", "Path to configuration payload JSON file to push")
 	bucketName := flag.String("bucket", "cfg_desired", "JetStream KV bucket name")
 	keyName := flag.String("key", "desired.vyos", "KV key name")
+	ensureBucket := flag.Bool("ensure-bucket", false, "Ensure KV bucket exists without pushing a payload")
 	ifNotExists := flag.Bool("if-not-exists", false, "Only seed if key does not already exist")
 	force := flag.Bool("force", false, "Force overwrite of key even if it already exists")
 	flag.Parse()
 
-	if err := run(*serverURL, *credsFile, *caFile, *payloadFile, *bucketName, *keyName, *probeOnly, *ifNotExists, *force); err != nil {
+	if err := run(*serverURL, *credsFile, *caFile, *payloadFile, *bucketName, *keyName, *probeOnly, *ensureBucket, *ifNotExists, *force); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(server, creds, ca, payloadPath, bucket, key string, probeOnly, ifNotExists, force bool) error {
+func run(server, creds, ca, payloadPath, bucket, key string, probeOnly, ensureBucket, ifNotExists, force bool) error {
 	opts := []nats.Option{
 		nats.UserCredentials(creds),
 		nats.Timeout(5 * time.Second),
@@ -77,15 +78,26 @@ func run(server, creds, ca, payloadPath, bucket, key string, probeOnly, ifNotExi
 		return nil
 	}
 
-	// Ensure KV bucket exists during actual payload seeding
+	// Ensure KV bucket exists during actual payload seeding or explicit bucket provisioning
+	desc := "OLG Appliance Desired Network Configuration Bucket"
+	history := uint8(10)
+	if bucket == "discovery_state" {
+		desc = "OLG WAN DHCP Cloud Discovery State Bucket"
+		history = 5
+	}
 	kv, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
 		Bucket:      bucket,
-		Description: "OLG Appliance Desired Network Configuration Bucket",
-		History:     10,
+		Description: desc,
+		History:     history,
 		Storage:     jetstream.FileStorage,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create/access KV bucket %s: %w", bucket, err)
+	}
+
+	if ensureBucket {
+		fmt.Printf("KV bucket '%s' ensured successfully.\n", bucket)
+		return nil
 	}
 
 	if payloadPath == "" {

@@ -592,3 +592,72 @@ func TestParseRetryAfterDeadline(t *testing.T) {
 		}
 	}
 }
+
+func TestESTServerTLSPoolAcceptsBirthCAAndIntermediateChain(t *testing.T) {
+	now := time.Now().UTC()
+	birthRoot := newTestCA(t, "Birth Root CA", true, nil, now)
+	birthIntermediate := newTestCA(t, "Birth Issuer CA", true, birthRoot, now)
+
+	birthBundle, err := ParseCABundlePEM(birthRoot.PEM, EnvProduction)
+	if err != nil {
+		t.Fatalf("ParseCABundlePEM: %v", err)
+	}
+	pool := buildESTServerTrustPool(birthBundle)
+
+	srvKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(777),
+		Subject:      pkix.Name{CommonName: "est.example.com"},
+		DNSNames:     []string{"est.example.com"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.AddDate(1, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, birthIntermediate.Cert, &srvKey.PublicKey, birthIntermediate.Key)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	srvCert, _ := x509.ParseCertificate(srvDER)
+	interPool := x509.NewCertPool()
+	interPool.AddCert(birthIntermediate.Cert)
+
+	if _, err := srvCert.Verify(x509.VerifyOptions{
+		DNSName:       "est.example.com",
+		Roots:         pool,
+		Intermediates: interPool,
+		CurrentTime:   now,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err != nil {
+		t.Fatalf("expected EST server cert + intermediate chain to verify against birth.ca pool, got %v", err)
+	}
+}
+
+func TestSplitLeafAndIntermediatesPreservesV1RootCA(t *testing.T) {
+	now := time.Now().UTC()
+	v1PEM := newTestV1SelfSignedRootPEM(t, "Legacy V1 Root CA", now)
+	v1Root, _, err := ParseCertificatePEM(v1PEM)
+	if err != nil {
+		t.Fatalf("ParseCertificatePEM v1Root: %v", err)
+	}
+	if v1Root.Version != 1 || v1Root.IsCA {
+		t.Fatalf("expected v1 root Version=1 IsCA=false, got Version=%d IsCA=%v", v1Root.Version, v1Root.IsCA)
+	}
+	inter := newTestCA(t, "Issuer CA", true, nil, now)
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafCert, _, _ := newTestLeaf(t, leafSpec{
+		CN:        "089798eeb450",
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.AddDate(1, 0, 0),
+		KeyUsage:  x509.KeyUsageDigitalSignature,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		SigAlg:    x509.ECDSAWithSHA256,
+		SignerKey: leafKey,
+		Parent:    inter,
+	})
+
+	leaf, cas := splitLeafAndIntermediates([]*x509.Certificate{leafCert}, "089798eeb450", []*x509.Certificate{inter.Cert, v1Root})
+	if leaf == nil || len(cas) != 2 {
+		t.Fatalf("expected leaf and both CA certs (Issuer + V1 Root), got leaf=%v cas=%d", leaf != nil, len(cas))
+	}
+}

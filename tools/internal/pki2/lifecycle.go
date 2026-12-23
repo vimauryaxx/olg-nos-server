@@ -377,17 +377,22 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 	containerState, inspectErr := opts.InspectUCentral(ctx, composeFile)
 	if inspectErr != nil {
 		_ = os.Remove(opts.UCentralAuthPath)
-		_ = opts.VerifyIsolation(ctx, composeFile)
+		reason := fmt.Sprintf("ISOLATION_FAILURE: inspect ucentral-client: %v", inspectErr)
+		retErr := inspectErr
+		if isoErr := opts.VerifyIsolation(ctx, composeFile); isoErr != nil {
+			reason = fmt.Sprintf("%s; containment failed: %v", reason, isoErr)
+			retErr = fmt.Errorf("%w; containment failed: %v", inspectErr, isoErr)
+		}
 		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
 		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
 			State:     CloudStateIsolationFailure,
 			Serial:    bootCtx.Serial,
-			LastError: fmt.Sprintf("ISOLATION_FAILURE: inspect ucentral-client: %v", inspectErr),
+			LastError: reason,
 			NextRetry: now.Add(backoff).Format(time.RFC3339),
 			Attempt:   failureAttempt + 1,
 			UpdatedAt: now.Format(time.RFC3339),
 		})
-		return false, backoff, failureAttempt + 1, inspectErr
+		return false, backoff, failureAttempt + 1, retErr
 	}
 
 	credsValid := verifyInstalledOperationalAndConsumerPaths(opts, factoryDir, deviceDir, opCAPath, bootCtx.Serial, now) == nil
@@ -398,17 +403,22 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 		expectedImageID, idErr := opts.ExpectedImageID(ctx, ucentralImage)
 		if idErr != nil {
 			_ = os.Remove(opts.UCentralAuthPath)
-			_ = opts.VerifyIsolation(ctx, composeFile)
+			reason := fmt.Sprintf("ISOLATION_FAILURE: inspect expected image %q: %v", ucentralImage, idErr)
+			retErr := idErr
+			if isoErr := opts.VerifyIsolation(ctx, composeFile); isoErr != nil {
+				reason = fmt.Sprintf("%s; containment failed: %v", reason, isoErr)
+				retErr = fmt.Errorf("%w; containment failed: %v", idErr, isoErr)
+			}
 			backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
 			_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
 				State:     CloudStateIsolationFailure,
 				Serial:    bootCtx.Serial,
-				LastError: fmt.Sprintf("ISOLATION_FAILURE: inspect expected image %q: %v", ucentralImage, idErr),
+				LastError: reason,
 				NextRetry: now.Add(backoff).Format(time.RFC3339),
 				Attempt:   failureAttempt + 1,
 				UpdatedAt: now.Format(time.RFC3339),
 			})
-			return false, backoff, failureAttempt + 1, idErr
+			return false, backoff, failureAttempt + 1, retErr
 		}
 		imageMatches := strings.TrimSpace(authRecImage(authRec)) != "" &&
 			strings.TrimSpace(containerState.Image) != "" &&

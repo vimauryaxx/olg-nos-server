@@ -346,7 +346,7 @@ func TestApplyDiscoveryCandidateAndParseWSLogs(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	lockPath := filepath.Join(t.TempDir(), "pki2-lifecycle.lock")
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, "", DiscoveryCandidate{
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, "", "", DiscoveryCandidate{
 		Source:   "dhcp_option_224",
 		Endpoint: "controller.corp.com:15002",
 	}); err != nil {
@@ -558,20 +558,20 @@ exit 1
 
 	// 1. Inspect error must be propagated.
 	_ = os.WriteFile(stateFile, []byte("inspect-fail"), 0o644)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", cand); err == nil {
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", "", cand); err == nil {
 		t.Fatal("expected docker inspect error to be propagated")
 	}
 
 	// 2. Restart failure after config write returns error.
 	_ = os.WriteFile(stateFile, []byte("restart-fail"), 0o644)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", cand); err == nil {
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", "", cand); err == nil {
 		t.Fatal("expected restart error on first attempt")
 	}
 
 	// 3. Even though config.json already contains new.example.com, the running container still
 	// logs old.example.com -> next call MUST retry restart!
 	_ = os.WriteFile(stateFile, []byte("restart-ok-old-log"), 0o644)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", cand); err != nil {
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", "", cand); err != nil {
 		t.Fatalf("expected restart retry to succeed, got %v", err)
 	}
 	rawCount, _ := os.ReadFile(restartCountFile)
@@ -583,20 +583,35 @@ exit 1
 func TestApplyDiscoveryCandidateBlockedByLifecycleAndSerialized(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
-	lockPath := filepath.Join(t.TempDir(), "pki2-lifecycle.lock")
+	lockPath := filepath.Join(dir, "pki2-lifecycle.lock")
 	cloudStatePath := filepath.Join(dir, "cloud-state.json")
+	rebootMarkerPath := filepath.Join(dir, "reboot-required")
 	originalCfg := `{"cloud":{"url":"wss://old.example.com:15002","tls":{"server_name":"old.example.com"}}}`
 	_ = os.WriteFile(cfgPath, []byte(originalCfg), 0o600)
 
 	cand := DiscoveryCandidate{Source: "cds", Endpoint: "new.example.com:15002"}
 
-	// 1. Lifecycle ENROLLMENT_BLOCKED prevents config update and container restart.
+	// 1. Missing cloud-state.json must fail closed.
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, cand); err == nil {
+		t.Fatal("expected error when cloud-state.json is missing")
+	}
+
+	// 2. Empty credentials_state must fail closed.
+	emptyCredsJSON, _ := json.Marshal(CloudStateRecord{
+		State: CloudStateUCentralStarted,
+	})
+	_ = os.WriteFile(cloudStatePath, emptyCredsJSON, 0o600)
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, cand); err == nil {
+		t.Fatal("expected error when credentials_state is empty")
+	}
+
+	// 3. Lifecycle ENROLLMENT_BLOCKED prevents config update and container restart.
 	blockedJSON, _ := json.Marshal(CloudStateRecord{
 		State:            CloudStateEnrollmentBlocked,
 		CredentialsState: CloudStateEnrollmentPending,
 	})
 	_ = os.WriteFile(cloudStatePath, blockedJSON, 0o600)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, cand); err == nil {
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, cand); err == nil {
 		t.Fatal("expected error when lifecycle state is ENROLLMENT_BLOCKED")
 	}
 	afterBlocked, _ := os.ReadFile(cfgPath)
@@ -604,20 +619,27 @@ func TestApplyDiscoveryCandidateBlockedByLifecycleAndSerialized(t *testing.T) {
 		t.Fatalf("config.json must not be modified when lifecycle blocks onboarding, got %s", string(afterBlocked))
 	}
 
-	// 2. Holding the lifecycle lock blocks applyDiscoveryCandidateSerialized until released.
-	unlock, err := acquireFileLock(lockPath)
-	if err != nil {
-		t.Fatalf("acquireFileLock: %v", err)
-	}
+	// 4. Present reboot-required marker must fail closed even when cloud-state.json is READY.
 	readyJSON, _ := json.Marshal(CloudStateRecord{
 		State:            CloudStateUCentralStarted,
 		CredentialsState: CloudStateCredentialsReady,
 	})
 	_ = os.WriteFile(cloudStatePath, readyJSON, 0o600)
+	_ = os.WriteFile(rebootMarkerPath, []byte("reset in progress\n"), 0o600)
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, cand); err == nil {
+		t.Fatal("expected error when reboot-required marker is present")
+	}
+	_ = os.Remove(rebootMarkerPath)
+
+	// 5. Holding the lifecycle lock blocks applyDiscoveryCandidateSerialized until released.
+	unlock, err := acquireFileLock(lockPath)
+	if err != nil {
+		t.Fatalf("acquireFileLock: %v", err)
+	}
 
 	done := make(chan error, 1)
 	go func() {
-		done <- applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, cand)
+		done <- applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, cand)
 	}()
 
 	select {
@@ -634,6 +656,234 @@ func TestApplyDiscoveryCandidateBlockedByLifecycleAndSerialized(t *testing.T) {
 	afterOK, _ := os.ReadFile(cfgPath)
 	if !strings.Contains(string(afterOK), "wss://new.example.com:15002") {
 		t.Fatalf("expected config.json to be updated after lock release, got %s", string(afterOK))
+	}
+
+	// 6. Deferral from lifecycle does NOT mark candidate as attempted in StepDiscoveryFSM.
+	now := time.Now().UTC()
+	lease := &WANDHCPLease{
+		EventType:   "BOUND",
+		LeaseIP:     "192.0.2.1",
+		LeaseExpiry: now.Add(time.Hour).Unix(),
+		Option224:   "wss://primary.example.com:15002",
+		Timestamp:   now.Add(-time.Minute).Unix(),
+	}
+	opts := DiscoveryOptions{
+		DiscoveryStatePath:     filepath.Join(dir, "discovery.state.json"),
+		FlashGatewayPath:       filepath.Join(dir, "no-flash"),
+		ImageDetailsPath:       filepath.Join(dir, "no-img"),
+		LocalFQDN:              "",
+		DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+		Now:                    func() time.Time { return now },
+		ReadDHCPLease:          func(context.Context) (*WANDHCPLease, error) { return lease, nil },
+		VerifyOperationalCreds: func(time.Time) error { return errors.New("pending") },
+		ApplyCandidate: func(context.Context, DiscoveryCandidate) error {
+			return errDiscoveryDeferredByLifecycle
+		},
+	}
+	rec, err := StepDiscoveryFSM(context.Background(), opts, nil)
+	if err == nil || rec.State != DiscoveryStateDiscover || len(rec.AttemptedCandidates) != 0 {
+		t.Fatalf("expected deferred apply to stay DISCOVER without marking candidate attempted, got rec=%+v err=%v", rec, err)
+	}
+	var appliedEndpoint string
+	opts.ApplyCandidate = func(_ context.Context, c DiscoveryCandidate) error {
+		appliedEndpoint = c.Endpoint
+		return nil
+	}
+	rec2, err := StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || rec2.State != DiscoveryStateValidating || appliedEndpoint != "wss://primary.example.com:15002" {
+		t.Fatalf("expected same primary candidate applied once authorized, got ep=%q rec=%+v err=%v", appliedEndpoint, rec2, err)
+	}
+}
+
+func TestDiscoveryFSMRetainsActiveLeaseAcrossTransientKVReadError(t *testing.T) {
+	now := time.Now().UTC()
+	expiry := now.Add(10 * time.Minute).Unix()
+	statePath := filepath.Join(t.TempDir(), "discovery.state.json")
+
+	applyCalls := 0
+	opts := DiscoveryOptions{
+		DiscoveryStatePath:     statePath,
+		FlashGatewayPath:       filepath.Join(t.TempDir(), "no-flash"),
+		ImageDetailsPath:       filepath.Join(t.TempDir(), "no-img"),
+		LocalFQDN:              "",
+		DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+		Now:                    func() time.Time { return now },
+		VerifyOperationalCreds: func(time.Time) error { return errors.New("pending") },
+		ApplyCandidate: func(context.Context, DiscoveryCandidate) error {
+			applyCalls++
+			return nil
+		},
+		CheckControllerOnline: func(context.Context, DiscoveryCandidate) (bool, error) {
+			return true, nil
+		},
+	}
+
+	// Start ONLINE via Option 224.
+	rec := &DiscoveryStateRecord{
+		State:              DiscoveryStateOnline,
+		Candidate:          &DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "wss://opt224.example.com:15002"},
+		LastLeaseOption224: "opt224.example.com:15002",
+		LastLeaseExpiry:    expiry,
+	}
+
+	// 1. Transient KV read error BEFORE expiry -> stays ONLINE, no apply/restart, expiry unchanged.
+	opts.ReadDHCPLease = func(context.Context) (*WANDHCPLease, error) {
+		return nil, errors.New("nats timeout")
+	}
+	rec, err := StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || rec.State != DiscoveryStateOnline || rec.LastLeaseExpiry != expiry || applyCalls != 0 {
+		t.Fatalf("expected ONLINE retained across transient KV error, got rec=%+v applyCalls=%d err=%v", rec, applyCalls, err)
+	}
+
+	// 2. Transient KV read error PAST original expiry -> withdraws active DHCP candidate.
+	now = time.Unix(expiry+1, 0).UTC()
+	recExpired, err := StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || recExpired.State != DiscoveryStateDiscover || recExpired.Candidate != nil || recExpired.LastLeaseExpiry != 0 {
+		t.Fatalf("expected withdrawal once original expiry passed, got rec=%+v err=%v", recExpired, err)
+	}
+
+	// 3. Confirmed RELEASE before expiry -> withdraws immediately and invokes ClearCandidate when no fallback exists.
+	clearCalls := 0
+	opts.ClearCandidate = func(context.Context) error {
+		clearCalls++
+		return nil
+	}
+	now = time.Unix(expiry-60, 0).UTC()
+	rec.LastLeaseExpiry = expiry
+	rec.State = DiscoveryStateOnline
+	rec.Candidate = &DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "wss://opt224.example.com:15002"}
+	rec.LastLeaseOption224 = "opt224.example.com:15002"
+	opts.ReadDHCPLease = func(context.Context) (*WANDHCPLease, error) {
+		return &WANDHCPLease{EventType: "RELEASE", LeaseExpiry: 0, Timestamp: now.Unix()}, nil
+	}
+	recReleased, err := StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || recReleased.State != DiscoveryStateDiscover || recReleased.Candidate != nil || recReleased.LastLeaseOption224 != "" || clearCalls != 1 {
+		t.Fatalf("expected immediate withdrawal and ClearCandidate on confirmed RELEASE, got rec=%+v clearCalls=%d err=%v", recReleased, clearCalls, err)
+	}
+
+	// 4. Verify clearDiscoveryCandidateSerialized removes cloud.url and cloud.tls.server_name.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	lockPath := filepath.Join(dir, "pki2-lifecycle.lock")
+	_ = os.WriteFile(cfgPath, []byte(`{"cloud":{"url":"wss://opt224.example.com:15002","tls":{"server_name":"opt224.example.com","ca_file":"/etc/olg/device-certs/ca.pem"}}}`), 0o600)
+	if err := clearDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath); err != nil {
+		t.Fatalf("clearDiscoveryCandidateSerialized failed: %v", err)
+	}
+	raw, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(raw), "opt224.example.com") {
+		t.Fatalf("expected withdrawn controller cleared from config.json, got %s", string(raw))
+	}
+}
+
+func TestDiscoveryFSMLazyCDSNotCalledWhenOnlineOrLocalAvailable(t *testing.T) {
+	now := time.Now().UTC()
+	statePath := filepath.Join(t.TempDir(), "discovery.state.json")
+	var cdsCalls atomic.Int32
+
+	opts := DiscoveryOptions{
+		DiscoveryStatePath:     statePath,
+		FlashGatewayPath:       filepath.Join(t.TempDir(), "no-flash"),
+		ImageDetailsPath:       filepath.Join(t.TempDir(), "no-img"),
+		LocalFQDN:              "",
+		DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+		Now:                    func() time.Time { return now },
+		VerifyOperationalCreds: func(time.Time) error { return nil },
+		QueryCDS: func(context.Context, string) (string, error) {
+			cdsCalls.Add(1)
+			return "cds.example.com:15002", nil
+		},
+		ReadDHCPLease: func(context.Context) (*WANDHCPLease, error) {
+			return &WANDHCPLease{
+				EventType:   "BOUND",
+				LeaseIP:     "192.0.2.10",
+				LeaseExpiry: now.Add(time.Hour).Unix(),
+				Option224:   "opt224.example.com:15002",
+				Timestamp:   now.Add(-time.Minute).Unix(),
+			}, nil
+		},
+		ApplyCandidate:        func(context.Context, DiscoveryCandidate) error { return nil },
+		CheckControllerOnline: func(context.Context, DiscoveryCandidate) (bool, error) { return true, nil },
+	}
+
+	// 1. Selecting local Option 224 and staying ONLINE across repeated polls -> 0 CDS calls.
+	rec, err := StepDiscoveryFSM(context.Background(), opts, nil)
+	if err != nil || rec.State != DiscoveryStateOnline {
+		t.Fatalf("expected ONLINE via Option 224, got rec=%+v err=%v", rec, err)
+	}
+	for i := 0; i < 5; i++ {
+		rec, err = StepDiscoveryFSM(context.Background(), opts, rec)
+		if err != nil || rec.State != DiscoveryStateOnline {
+			t.Fatalf("poll %d failed: rec=%+v err=%v", i, rec, err)
+		}
+	}
+	if cdsCalls.Load() != 0 {
+		t.Fatalf("expected 0 CDS calls while local Option 224 is selected/ONLINE, got %d", cdsCalls.Load())
+	}
+
+	// 2. Exhausted local candidate -> lazily calls CDS and recovers!
+	rec.State = DiscoveryStateDiscover
+	rec.Candidate = nil
+	rec.AttemptedCandidates = markCandidateAttempted(nil, DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "wss://opt224.example.com:15002"})
+	rec, err = StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || rec.State != DiscoveryStateOnline || rec.Candidate == nil || rec.Candidate.Source != "cds" {
+		t.Fatalf("expected lazy CDS recovery after local candidates exhausted, got rec=%+v err=%v", rec, err)
+	}
+	if cdsCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 CDS call when local exhausted, got %d", cdsCalls.Load())
+	}
+
+	// 3. EST_BOOTSTRAP_PENDING with no local candidates -> 0 additional CDS calls.
+	opts.ReadDHCPLease = func(context.Context) (*WANDHCPLease, error) { return nil, nil }
+	opts.VerifyOperationalCreds = func(time.Time) error { return errors.New("no operational cert") }
+	recPending, err := StepDiscoveryFSM(context.Background(), opts, nil)
+	if err != nil || !recPending.ESTBootstrapPending || cdsCalls.Load() != 1 {
+		t.Fatalf("expected 0 CDS calls when EST pending, got rec=%+v cdsCalls=%d err=%v", recPending, cdsCalls.Load(), err)
+	}
+}
+
+func TestDiscoveryFSMSurfacesSaveStateErrors(t *testing.T) {
+	now := time.Now().UTC()
+	// Use a path where the parent is a regular file so saveDiscoveryState fails deterministically.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	_ = os.WriteFile(blocker, []byte("x"), 0o644)
+	badStatePath := filepath.Join(blocker, "discovery.state.json")
+
+	opts := DiscoveryOptions{
+		DiscoveryStatePath:     badStatePath,
+		FlashGatewayPath:       filepath.Join(t.TempDir(), "no-flash"),
+		ImageDetailsPath:       filepath.Join(t.TempDir(), "no-img"),
+		LocalFQDN:              "",
+		DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+		ReadDHCPLease:          func(context.Context) (*WANDHCPLease, error) { return nil, nil },
+		VerifyOperationalCreds: func(time.Time) error { return errors.New("pending") },
+		Now:                    func() time.Time { return now },
+	}
+
+	// 1. No-candidate early return surfaces saveDiscoveryState error.
+	rec, err := StepDiscoveryFSM(context.Background(), opts, nil)
+	if err == nil || !strings.Contains(err.Error(), "save discovery state") || rec == nil {
+		t.Fatalf("expected save discovery state error on no-candidate branch, got rec=%+v err=%v", rec, err)
+	}
+
+	// 2. Failed-apply early return preserves BOTH apply error and saveDiscoveryState error.
+	opts.ReadDHCPLease = func(context.Context) (*WANDHCPLease, error) {
+		return &WANDHCPLease{
+			EventType:   "BOUND",
+			LeaseIP:     "192.0.2.10",
+			LeaseExpiry: now.Add(time.Hour).Unix(),
+			Option224:   "ctrl.example.com:15002",
+			Timestamp:   now.Add(-time.Minute).Unix(),
+		}, nil
+	}
+	opts.ApplyCandidate = func(context.Context, DiscoveryCandidate) error {
+		return errors.New("apply boom")
+	}
+	rec, err = StepDiscoveryFSM(context.Background(), opts, nil)
+	if err == nil || !strings.Contains(err.Error(), "apply boom") || !strings.Contains(err.Error(), "save discovery state") {
+		t.Fatalf("expected both apply and save errors preserved, got rec=%+v err=%v", rec, err)
+	}
+	if rec == nil || len(rec.AttemptedCandidates) != 1 {
+		t.Fatalf("expected in-memory attempted candidate preserved for retry, got %+v", rec)
 	}
 }
 

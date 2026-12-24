@@ -510,28 +510,61 @@ if pki2_enroll_operational "$TMP_DIR/pki2_fail" "$TMP_DIR/pki2.json" "$FACTORY_M
   exit 1
 fi
 
-# 14. Phase 5 Finding 5: olg-discovery must fail closed when WAN identity is unset or non-WAN
+# 14. Phase 5 Finding 5: olg-discovery resolves WAN from real mappings[] (direct and bridged) and fails closed
 DISC_STATE_DIR="$TMP_DIR/disc_state"
-mkdir -p "$DISC_STATE_DIR"
-OLG_STATE_DIR="$DISC_STATE_DIR" OLG_INTERFACE_MAP_FILE="$TMP_DIR/missing_map.json" OLG_WAN_INTERFACE="" \
+DISC_MAP_FILE="$TMP_DIR/interface_map.json"
+DISC_SYS_NET="$TMP_DIR/sys_class_net"
+mkdir -p "$DISC_STATE_DIR" "$DISC_SYS_NET/wan" "$DISC_SYS_NET/br0"
+cat > "$DISC_MAP_FILE" <<'EOF'
+{
+  "serial": "089798eeb450",
+  "allow_inferred_fallback": false,
+  "mappings": [
+    {
+      "host_port": "eth0",
+      "pci_address": "0000:01:00.0",
+      "mac_address": "08:97:98:ee:b4:50",
+      "vyos_port": "wan",
+      "role": "wan"
+    }
+  ]
+}
+EOF
+OLG_STATE_DIR="$DISC_STATE_DIR" OLG_INTERFACE_MAP_FILE="$TMP_DIR/missing_map.json" OLG_SYS_CLASS_NET="$DISC_SYS_NET" \
   interface=br0 reason=BOUND new_ip_address=192.0.2.10 new_option_224="gw.example.com:15002" \
   sh "$REPO_ROOT/scripts/vyos/olg-discovery"
 if [ -e "$DISC_STATE_DIR/wan_dhcp_lease.json" ]; then
   echo "FAIL: olg-discovery must not write lease when WAN identity is unset" >&2
   exit 1
 fi
-OLG_STATE_DIR="$DISC_STATE_DIR" OLG_WAN_INTERFACE="eth9" \
+OLG_STATE_DIR="$DISC_STATE_DIR" OLG_INTERFACE_MAP_FILE="$DISC_MAP_FILE" OLG_SYS_CLASS_NET="$DISC_SYS_NET" \
   interface=br1 reason=BOUND new_ip_address=192.0.2.11 new_option_224="rogue.example.com:15002" \
   sh "$REPO_ROOT/scripts/vyos/olg-discovery"
 if [ -e "$DISC_STATE_DIR/wan_dhcp_lease.json" ]; then
   echo "FAIL: olg-discovery must reject non-WAN DHCP events" >&2
   exit 1
 fi
-OLG_STATE_DIR="$DISC_STATE_DIR" OLG_WAN_INTERFACE="eth9" \
-  interface=eth9 reason=BOUND new_ip_address=192.0.2.12 new_option_224="good.example.com:15002" \
+OLG_STATE_DIR="$DISC_STATE_DIR" OLG_INTERFACE_MAP_FILE="$DISC_MAP_FILE" OLG_SYS_CLASS_NET="$DISC_SYS_NET" \
+  interface=wan reason=BOUND new_ip_address=192.0.2.12 new_option_224="direct.example.com:15002" \
   sh "$REPO_ROOT/scripts/vyos/olg-discovery"
-if [ ! -f "$DISC_STATE_DIR/wan_dhcp_lease.json" ] || ! grep -q "good.example.com:15002" "$DISC_STATE_DIR/wan_dhcp_lease.json"; then
-  echo "FAIL: olg-discovery must write lease for valid WAN interface" >&2
+if [ ! -f "$DISC_STATE_DIR/wan_dhcp_lease.json" ] || ! grep -q "direct.example.com:15002" "$DISC_STATE_DIR/wan_dhcp_lease.json"; then
+  echo "FAIL: olg-discovery must write lease for direct WAN interface from mappings[]" >&2
+  exit 1
+fi
+rm -f "$DISC_STATE_DIR/wan_dhcp_lease.json"
+ln -s "../br0" "$DISC_SYS_NET/wan/master"
+OLG_STATE_DIR="$DISC_STATE_DIR" OLG_INTERFACE_MAP_FILE="$DISC_MAP_FILE" OLG_SYS_CLASS_NET="$DISC_SYS_NET" \
+  interface=wan reason=BOUND new_ip_address=192.0.2.13 new_option_224="wrong.example.com:15002" \
+  sh "$REPO_ROOT/scripts/vyos/olg-discovery"
+if [ -e "$DISC_STATE_DIR/wan_dhcp_lease.json" ]; then
+  echo "FAIL: olg-discovery must match bridge master (br0) when WAN port is enslaved" >&2
+  exit 1
+fi
+OLG_STATE_DIR="$DISC_STATE_DIR" OLG_INTERFACE_MAP_FILE="$DISC_MAP_FILE" OLG_SYS_CLASS_NET="$DISC_SYS_NET" \
+  interface=br0 reason=BOUND new_ip_address=192.0.2.14 new_option_224="bridged.example.com:15002" \
+  sh "$REPO_ROOT/scripts/vyos/olg-discovery"
+if [ ! -f "$DISC_STATE_DIR/wan_dhcp_lease.json" ] || ! grep -q "bridged.example.com:15002" "$DISC_STATE_DIR/wan_dhcp_lease.json"; then
+  echo "FAIL: olg-discovery must write lease for bridged WAN master (br0)" >&2
   exit 1
 fi
 

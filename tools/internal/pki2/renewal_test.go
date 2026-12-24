@@ -77,8 +77,10 @@ func TestRotateOperationalCredentialsCommitRollbackAndTransientOutage(t *testing
 	var gen2 string
 	j1, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
 		FactoryDir:     f.factoryDir,
-		DeviceCertsDir: f.deviceDir,
-		JournalPath:    journalPath,
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: filepath.Join(filepath.Dir(f.lockPath), "reboot-required"),
 		Now:            func() time.Time { return f.now },
 		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
 			gen2 = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
@@ -95,8 +97,10 @@ func TestRotateOperationalCredentialsCommitRollbackAndTransientOutage(t *testing
 	var gen3 string
 	j2, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
 		FactoryDir:     f.factoryDir,
-		DeviceCertsDir: f.deviceDir,
-		JournalPath:    journalPath,
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: filepath.Join(filepath.Dir(f.lockPath), "reboot-required"),
 		Now:            func() time.Time { return f.now },
 		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
 			gen3 = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
@@ -114,8 +118,10 @@ func TestRotateOperationalCredentialsCommitRollbackAndTransientOutage(t *testing
 	// 3. Handshake rejection during Probe 1 -> rolls back to previous generation (gen3) and marks ROLLBACK_COMPLETED.
 	j3, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
 		FactoryDir:     f.factoryDir,
-		DeviceCertsDir: f.deviceDir,
-		JournalPath:    journalPath,
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: filepath.Join(filepath.Dir(f.lockPath), "reboot-required"),
 		Now:            func() time.Time { return f.now },
 		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
 			_ = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
@@ -204,8 +210,10 @@ func TestRotateOperationalCredentialsRollbackFailurePreservesRecoverableState(t 
 	// Remove previous generation directory inside ReenrollFn so rollback MUST fail.
 	j, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
 		FactoryDir:     f.factoryDir,
-		DeviceCertsDir: f.deviceDir,
-		JournalPath:    journalPath,
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: filepath.Join(filepath.Dir(f.lockPath), "reboot-required"),
 		Now:            func() time.Time { return f.now },
 		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
 			_ = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
@@ -239,17 +247,21 @@ func TestRotateOperationalCredentialsRollbackFailurePreservesRecoverableState(t 
 	}
 }
 
-func TestRotateOperationalCredentialsMissingProbesStayFilesInstalled(t *testing.T) {
+func TestRotateOperationalCredentialsMissingProbesRejectsBeforeActivation(t *testing.T) {
 	f := newLifecycleFixture(t, true, true)
-	_ = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
+	gen1 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
 	journalPath := filepath.Join(t.TempDir(), "credential-generation.json")
 
+	reenrollCalls := 0
 	j, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
 		FactoryDir:     f.factoryDir,
-		DeviceCertsDir: f.deviceDir,
-		JournalPath:    journalPath,
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: filepath.Join(filepath.Dir(f.lockPath), "reboot-required"),
 		Now:            func() time.Time { return f.now },
 		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
+			reenrollCalls++
 			_ = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
 			return &ESTEnrollmentResult{Mode: "reenroll", Serial: f.serial}, nil
 		},
@@ -257,18 +269,165 @@ func TestRotateOperationalCredentialsMissingProbesStayFilesInstalled(t *testing.
 	if err == nil {
 		t.Fatal("expected error when mandatory consumer probes are missing")
 	}
-	if j.State != JournalStateFilesInstalled {
-		t.Fatalf("expected FILES_INSTALLED when probes are missing (never COMMITTED), got %q", j.State)
+	if !strings.Contains(err.Error(), "ProbeUCentral") || !strings.Contains(err.Error(), "ProbeGuestReadiness") {
+		t.Fatalf("expected missing probe names in error, got %v", err)
 	}
-	raw, readErr := os.ReadFile(journalPath)
-	if readErr != nil {
-		t.Fatalf("read persisted journal: %v", readErr)
+	if j != nil || reenrollCalls != 0 {
+		t.Fatalf("expected rotation aborted before ReenrollFn; journal=%v reenrollCalls=%d", j, reenrollCalls)
 	}
-	var diskJournal RotationJournal
-	if uErr := json.Unmarshal(raw, &diskJournal); uErr != nil {
-		t.Fatalf("unmarshal persisted journal: %v", uErr)
+	if got := currentGenerationName(f.deviceDir); got != gen1 {
+		t.Fatalf("expected current symlink unchanged on %s, got %s", gen1, got)
 	}
-	if diskJournal.State != JournalStateFilesInstalled || !strings.Contains(diskJournal.LastError, "ProbeUCentral") || !strings.Contains(diskJournal.LastError, "ProbeGuestReadiness") {
-		t.Fatalf("expected persisted FILES_INSTALLED journal listing missing probes, got %+v", diskJournal)
+	if _, statErr := os.Stat(journalPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no rotation journal written when probes are missing, statErr=%v", statErr)
+	}
+}
+
+func TestRecoverPendingRotationStrictAndIdempotent(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	gen1 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
+	gen2 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
+	journalPath := filepath.Join(t.TempDir(), "credential-generation.json")
+
+	// 1. Empty PreviousGeneration must fail and must NOT mark ROLLBACK_COMPLETED.
+	_ = saveRotationJournal(journalPath, RotationJournal{
+		State:        JournalStatePrepared,
+		Generation:   gen2,
+		Participants: []string{"operational.pem", "operational.ca", "key.pem"},
+		UpdatedAt:    f.now.Format(time.RFC3339),
+	})
+	if j, err := RecoverPendingRotation(journalPath, f.deviceDir, f.now); err == nil || j.State == JournalStateRollbackCompleted {
+		t.Fatalf("expected error and non-ROLLBACK_COMPLETED for empty previous_generation, got j=%+v err=%v", j, err)
+	}
+
+	// 2. Valid interrupted PREPARED rolls back to gen1 and second boot is idempotent.
+	_ = saveRotationJournal(journalPath, RotationJournal{
+		State:              JournalStatePrepared,
+		Generation:         gen2,
+		PreviousGeneration: gen1,
+		Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+		UpdatedAt:          f.now.Format(time.RFC3339),
+	})
+	rec1, err := RecoverPendingRotation(journalPath, f.deviceDir, f.now)
+	if err != nil || rec1.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen1 {
+		t.Fatalf("first recovery failed: rec=%+v cur=%s err=%v", rec1, currentGenerationName(f.deviceDir), err)
+	}
+	rec2, err := RecoverPendingRotation(journalPath, f.deviceDir, f.now.Add(time.Minute))
+	if err != nil || rec2.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen1 {
+		t.Fatalf("second recovery not idempotent: rec=%+v cur=%s err=%v", rec2, currentGenerationName(f.deviceDir), err)
+	}
+
+	// 3. Already COMMITTED transaction is left untouched.
+	_ = saveRotationJournal(journalPath, RotationJournal{
+		State:              JournalStateCommitted,
+		Generation:         gen2,
+		PreviousGeneration: gen1,
+		Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+		UpdatedAt:          f.now.Format(time.RFC3339),
+	})
+	committed, err := RecoverPendingRotation(journalPath, f.deviceDir, f.now)
+	if err != nil || committed.State != JournalStateCommitted {
+		t.Fatalf("expected COMMITTED journal untouched, got %+v err=%v", committed, err)
+	}
+
+	// 4. Missing required file in PreviousGeneration fails rollback.
+	_ = os.Remove(filepath.Join(f.deviceDir, "generations", gen1, "key.pem"))
+	_ = saveRotationJournal(journalPath, RotationJournal{
+		State:              JournalStateFilesInstalled,
+		Generation:         gen2,
+		PreviousGeneration: gen1,
+		Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+		UpdatedAt:          f.now.Format(time.RFC3339),
+	})
+	if j, err := RecoverPendingRotation(journalPath, f.deviceDir, f.now); err == nil || j.State == JournalStateRollbackCompleted {
+		t.Fatalf("expected rollback failure when previous generation missing key.pem, got j=%+v err=%v", j, err)
+	}
+}
+
+func TestRotateOperationalCredentialsAbortsOnResetOrNewerGeneration(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	gen1 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
+	journalPath := filepath.Join(t.TempDir(), "credential-generation.json")
+	rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
+
+	// 1. Reset marker appearing before activation aborts BeforeActivate.
+	_ = os.WriteFile(rebootMarker, []byte("reset\n"), 0o600)
+	_, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
+		FactoryDir:         f.factoryDir,
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: rebootMarker,
+		Now:                func() time.Time { return f.now },
+		ReenrollFn: func(_ context.Context, estOpts ESTClientOptions) (*ESTEnrollmentResult, error) {
+			if estOpts.BeforeActivate != nil {
+				if err := estOpts.BeforeActivate(f.serial, "002"); err != nil {
+					return nil, err
+				}
+			}
+			return &ESTEnrollmentResult{Mode: "reenroll", Serial: f.serial}, nil
+		},
+		ProbeUCentral:       func(context.Context, string) error { return nil },
+		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "reset/reboot marker") {
+		t.Fatalf("expected abort when reboot-required marker present, got %v", err)
+	}
+	_ = os.Remove(rebootMarker)
+
+	// 2. Concurrent generation change before activation aborts BeforeActivate.
+	var gen2 string
+	_, err = RotateOperationalCredentials(context.Background(), RenewalOptions{
+		FactoryDir:         f.factoryDir,
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: rebootMarker,
+		Now:                func() time.Time { return f.now },
+		ReenrollFn: func(_ context.Context, estOpts ESTClientOptions) (*ESTEnrollmentResult, error) {
+			gen2 = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
+			if estOpts.BeforeActivate != nil {
+				if err := estOpts.BeforeActivate(f.serial, "003"); err != nil {
+					return nil, err
+				}
+			}
+			return &ESTEnrollmentResult{Mode: "reenroll", Serial: f.serial}, nil
+		},
+		ProbeUCentral:       func(context.Context, string) error { return nil },
+		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "active generation changed") {
+		t.Fatalf("expected abort when active generation changed concurrently, got %v", err)
+	}
+
+	// 3. Rollback must refuse to overwrite a newer generation.
+	opts := RenewalOptions{
+		FactoryDir:         f.factoryDir,
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: rebootMarker,
+		Now:                func() time.Time { return f.now },
+	}
+	j := RotationJournal{State: JournalStateFilesInstalled, Generation: gen1, PreviousGeneration: "000"}
+	rbErr := rollbackAndPersist(opts, &j, "000", "probe 1", errors.New("revoked"))
+	if rbErr == nil || !strings.Contains(rbErr.Error(), "refusing rollback") || currentGenerationName(f.deviceDir) != gen2 {
+		t.Fatalf("expected rollback refused leaving newer generation %s intact, got cur=%s err=%v", gen2, currentGenerationName(f.deviceDir), rbErr)
+	}
+}
+
+func TestRecoverPendingRotationAcceptsNumericJournalFromStartupNode(t *testing.T) {
+	journalPath := filepath.Join(t.TempDir(), "credential-generation.json")
+	deviceDir := t.TempDir()
+	numeric := `{"generation":1,"previous_generation":0,"state":"COMMITTED","participants":[],"updated_at":"2026-12-24T06:47:01Z"}`
+	if err := os.WriteFile(journalPath, []byte(numeric), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	rec, err := RecoverPendingRotation(journalPath, deviceDir, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("expected numeric COMMITTED journal accepted, got %v", err)
+	}
+	if rec.State != JournalStateCommitted || rec.Generation != "001" || rec.PreviousGeneration != "" {
+		t.Fatalf("unexpected parsed journal: %+v", rec)
 	}
 }

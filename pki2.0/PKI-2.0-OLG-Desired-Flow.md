@@ -79,12 +79,12 @@
 * **How It Is Achieved:**
   * **VyOS WAN Bring-up:** VyOS configures `br0` (physical WAN) with dynamic DHCP and activates SNAT Rule 100 (Masquerading traffic from management bridge `192.168.254.0/24`). This gives the Ubuntu host outbound Internet access.
   * **DHCP Option Sniffing & Relay:**
-    - VyOS's DHCP client receives the lease on `br0`. A dhclient hook script (`/etc/dhcp/dhclient-exit-hooks.d/olg-discovery`) extracts CAPWAP Option 138 (IP) and Private Option 224 (FQDN:port) on `BOUND`, `RENEW`, `REBIND`, `EXPIRE`, or `RELEASE` events.
+    - VyOS's DHCP client runs the exit hook (`/etc/dhcp/dhclient-exit-hooks.d/olg-discovery`), which resolves the authoritative WAN interface from `interface_map.json` (`mappings[]` with `role == "wan"`, following `/sys/class/net/<wan_port>/master` when bridged rather than hardcoding `br0`). Events from non-WAN interfaces or when WAN identity cannot be resolved are dropped (fail closed).
+    - For valid WAN `BOUND`, `RENEW`, `REBIND`, `EXPIRE`, or `RELEASE` events, the hook extracts CAPWAP Option 138 (IP) and Private Option 224 (FQDN:port) and writes `/run/olg/wan_dhcp_lease.json`.
     - `vyos-nats-agent` publishes structured lease data to NATS JetStream KV bucket `discovery_state` under key `wan_dhcp`:
       ```json
       {
         "event_type": "BOUND",
-        "wan_interface": "br0",
         "lease_ip": "203.0.113.15",
         "lease_expiry": 1789134000,
         "option_138": "198.51.100.10:15002",
@@ -105,11 +105,10 @@
   * **Retained Lease Validation:** When reading or replaying `wan_dhcp`, the discovery daemon verifies:
     1. Lifecycle state: must be `BOUND`, `RENEW`, or `REBIND`; `EXPIRE` or `RELEASE` events immediately purge candidate endpoints and re-enter `DISCOVER`.
     2. Freshness & active window: verifies `timestamp <= now < lease_expiry`. Stale or expired records are rejected and discarded.
-    3. Interface match: verifies `wan_interface == "br0"`.
+    3. Authoritative WAN filtering is enforced upstream by `olg-discovery` (resolved from `interface_map.json` + sysfs bridge master; non-WAN events are never written to `/run/olg/wan_dhcp_lease.json`, so no hardcoded `wan_interface` field is carried in the payload).
   * **Priority Resolution & Option 138 Policy:**
     1. DHCP Option 224 / 138 (fetched from validated NATS KV `discovery_state`).
-       - For Option 138 (IP), strict TLS verification mandates an `iPAddress` SAN on the controller certificate.
-       - To preserve field compatibility with existing OpenWiFi setups where controller certificates have FQDN-only SANs, administrators can explicitly set `allow_insecure_ip_discovery: true` in `/etc/olg/hardware-profile.json` (logging an explicit security warning).
+       - For Option 138 (IP), strict TLS verification mandates an `iPAddress` SAN on the controller certificate. No IP-SAN bypass toggle is supported; FQDN-only certificates must use Option 224, DNS, or CDS.
     2. Static flash gateway `/etc/olg/gateway.flash` (if present).
     3. Default local DNS `openwifi.wlan.local:15002`.
     4. Cloud Discovery Service (CDS) REST Redirector: Queries `https://discovery.open-lan.org/v1/devices/{SYS_SERIAL}`.
@@ -383,12 +382,12 @@ The following 24 test specifications define the formal validation criteria for t
 * **Failure Handling:** Enters `ORPHAN` state after 4 hours if CDS endpoint is unreachable.
 * **Acceptance Criteria:** Successful end-to-end bootstrap with zero local controller configuration.
 
-### TC-10: DHCP Option 138 IP-Based Discovery & Compatibility Policy
+### TC-10: DHCP Option 138 IP-Based Discovery (Strict TLS Only)
 * **Scenario:** Upstream DHCP server advertises CAPWAP Option 138 with raw IPv4 address (e.g. `198.51.100.10:15002`).
 * **Preconditions:** DHCP lease on VyOS WAN contains Option 138.
-* **Expected Behavior:** VyOS relays Option 138 to NATS `discovery_state`; host discovery daemon evaluates IP; attempts TLS handshake verifying IP against server certificate `iPAddress` SAN. If certificate has FQDN-only SAN, connection is refused by default, but succeeds if administrator explicitly configured `allow_insecure_ip_discovery: true` (logging an explicit security warning).
-* **Failure Handling:** Rejects unauthenticated bypass unless explicitly authorized in configuration.
-* **Acceptance Criteria:** Secure IP-SAN validation enforced by default; field compatibility preserved when deliberately configured.
+* **Expected Behavior:** VyOS relays Option 138 to NATS `discovery_state`; host discovery daemon evaluates IP; attempts strict TLS handshake verifying IP against server certificate `iPAddress` SAN. If certificate has FQDN-only SAN, connection is refused.
+* **Failure Handling:** Rejects connections lacking a matching `iPAddress` SAN (no bypass supported).
+* **Acceptance Criteria:** Strict IP-SAN validation enforced with no bypass toggle.
 
 ### TC-11: DHCP Option 224 FQDN Discovery
 * **Scenario:** Upstream DHCP server advertises Private Option 224 with enterprise FQDN (e.g. `controller.corp.net:15002`).

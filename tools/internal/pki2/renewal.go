@@ -39,6 +39,58 @@ type RotationJournal struct {
 	UpdatedAt          string               `json:"updated_at"`
 }
 
+// UnmarshalJSON accepts both string generation names ("001") and numeric generation IDs
+// written by startup_node.sh (1, 0 -> "" for "no previous generation").
+func (j *RotationJournal) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		State              RotationJournalState `json:"state"`
+		Generation         json.RawMessage      `json:"generation"`
+		PreviousGeneration json.RawMessage      `json:"previous_generation"`
+		Participants       []string             `json:"participants"`
+		Serial             string               `json:"serial"`
+		LastError          string               `json:"last_error"`
+		UpdatedAt          string               `json:"updated_at"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	gen, err := parseFlexGeneration(raw.Generation)
+	if err != nil {
+		return fmt.Errorf("invalid generation: %w", err)
+	}
+	prevGen, err := parseFlexGeneration(raw.PreviousGeneration)
+	if err != nil {
+		return fmt.Errorf("invalid previous_generation: %w", err)
+	}
+	j.State = raw.State
+	j.Generation = gen
+	j.PreviousGeneration = prevGen
+	j.Participants = raw.Participants
+	j.Serial = raw.Serial
+	j.LastError = raw.LastError
+	j.UpdatedAt = raw.UpdatedAt
+	return nil
+}
+
+func parseFlexGeneration(raw json.RawMessage) (string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s, nil
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err == nil {
+		if n <= 0 {
+			return "", nil
+		}
+		return fmt.Sprintf("%03d", n), nil
+	}
+	return "", fmt.Errorf("expected string or integer, got %s", trimmed)
+}
+
 // ExpiryCheckResult summarizes operational certificate expiry status.
 type ExpiryCheckResult struct {
 	NeedsRenewal bool          `json:"needs_renewal"`
@@ -60,6 +112,8 @@ type RenewalOptions struct {
 	DeviceCertsDir     string
 	OperationalCAPath  string
 	JournalPath        string
+	LifecycleLockPath  string
+	RebootRequiredPath string
 	HostEnvironment    Environment
 	SkipEgressCheck    bool
 	ExtraRootCAs       *x509.CertPool
@@ -79,6 +133,12 @@ func (o RenewalOptions) withDefaults() RenewalOptions {
 	}
 	if strings.TrimSpace(o.JournalPath) == "" {
 		o.JournalPath = DefaultJournalPath
+	}
+	if strings.TrimSpace(o.LifecycleLockPath) == "" {
+		o.LifecycleLockPath = DefaultLifecycleLockPath
+	}
+	if strings.TrimSpace(o.RebootRequiredPath) == "" {
+		o.RebootRequiredPath = DefaultRebootRequiredPath
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -126,6 +186,20 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	opts = opts.withDefaults()
 	now := opts.Now().UTC()
 
+	// Fail closed BEFORE invoking ReenrollFn, staging, or switching `current` if mandatory probes are absent.
+	var missingProbes []string
+	if opts.ProbeUCentral == nil {
+		missingProbes = append(missingProbes, "ProbeUCentral")
+	}
+	if opts.ProbeGuestReadiness == nil {
+		missingProbes = append(missingProbes, "ProbeGuestReadiness")
+	}
+	if len(missingProbes) > 0 {
+		mErr := fmt.Errorf("missing mandatory consumer probes (%s); refusing to start rotation before activation", strings.Join(missingProbes, ", "))
+		fmt.Fprintf(os.Stderr, "pki2 renewal: %v\n", mErr)
+		return nil, mErr
+	}
+
 	prevGen := currentGenerationName(opts.DeviceCertsDir)
 
 	// Phase 1: Re-enroll & validate candidate credentials before modifying active state or journal.
@@ -142,24 +216,37 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 		Sleep:             opts.Sleep,
 	}
 
-	// Phase 2: Stage new generation and durably persist PREPARED in the transaction journal
-	// strictly BEFORE switching the active `current` symlink.
+	// Phase 2: Stage new generation outside the lock, then acquire the shared lifecycle lock
+	// to re-verify no reset is in progress and `current` still matches `prevGen` before persisting
+	// PREPARED and switching the active `current` symlink.
 	var preparedSaved bool
 	var journal RotationJournal
 	estOpts.BeforeActivate = func(serial, candidateGen string) error {
-		journal = RotationJournal{
-			State:              JournalStatePrepared,
-			Generation:         candidateGen,
-			PreviousGeneration: prevGen,
-			Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
-			Serial:             serial,
-			UpdatedAt:          opts.Now().UTC().Format(time.RFC3339),
-		}
-		if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
-			return err
-		}
-		preparedSaved = true
-		return nil
+		return withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+			if strings.TrimSpace(opts.RebootRequiredPath) != "" {
+				if _, statErr := os.Stat(opts.RebootRequiredPath); statErr == nil {
+					return fmt.Errorf("rotation aborted: reset/reboot marker %q is present", opts.RebootRequiredPath)
+				} else if !os.IsNotExist(statErr) {
+					return fmt.Errorf("rotation aborted: stat reboot marker %q: %w", opts.RebootRequiredPath, statErr)
+				}
+			}
+			if cur := currentGenerationName(opts.DeviceCertsDir); cur != prevGen {
+				return fmt.Errorf("rotation aborted: active generation changed from %q to %q", prevGen, cur)
+			}
+			journal = RotationJournal{
+				State:              JournalStatePrepared,
+				Generation:         candidateGen,
+				PreviousGeneration: prevGen,
+				Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+				Serial:             serial,
+				UpdatedAt:          opts.Now().UTC().Format(time.RFC3339),
+			}
+			if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+				return err
+			}
+			preparedSaved = true
+			return nil
+		})
 	}
 
 	res, err := opts.ReenrollFn(ctx, estOpts)
@@ -189,27 +276,6 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	}
 
 	// Phase 4: Dual-consumer probes (Probe 1: uCentral activation, Probe 2: VyOS guest readiness).
-	// Missing mandatory probe callbacks must never be treated as successful validation (do not COMMIT).
-	var missingProbes []string
-	if opts.ProbeUCentral == nil {
-		missingProbes = append(missingProbes, "ProbeUCentral")
-	}
-	if opts.ProbeGuestReadiness == nil {
-		missingProbes = append(missingProbes, "ProbeGuestReadiness")
-	}
-	if len(missingProbes) > 0 {
-		mErr := fmt.Errorf("missing mandatory consumer probes (%s); keeping %s instead of committing", strings.Join(missingProbes, ", "), JournalStateFilesInstalled)
-		journal.LastError = mErr.Error()
-		journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
-		fmt.Fprintf(os.Stderr, "pki2 renewal: %v\n", mErr)
-		var jErr error
-		if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
-			jErr = fmt.Errorf("persist rotation journal %q: %w", opts.JournalPath, err)
-			fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR %v\n", jErr)
-		}
-		return &journal, errors.Join(mErr, jErr)
-	}
-
 	if pErr := opts.ProbeUCentral(ctx, newGen); pErr != nil {
 		if errors.Is(pErr, ErrTransientProbeOutage) {
 			// Transient outage invariant: keep FILES_INSTALLED and do NOT roll back valid certs.
@@ -242,24 +308,32 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 }
 
 func rollbackAndPersist(opts RenewalOptions, journal *RotationJournal, prevGen, label string, probeErr error) error {
-	rbErr := rollbackToGeneration(opts.DeviceCertsDir, prevGen)
-	if rbErr != nil {
-		// Keep FILES_INSTALLED (recoverable state); never report ROLLBACK_COMPLETED if rollback failed.
-		journal.State = JournalStateFilesInstalled
-		journal.LastError = fmt.Sprintf("%s rollback failed (%v): %v", label, rbErr, probeErr)
-		fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR %s rollback to %q failed: %v (probe error: %v)\n", label, prevGen, rbErr, probeErr)
-	} else {
-		journal.State = JournalStateRollbackCompleted
-		journal.LastError = fmt.Sprintf("%s rollback: %v", label, probeErr)
-		fmt.Fprintf(os.Stderr, "pki2 renewal: %s failed (%v); rolled back to %q\n", label, probeErr, prevGen)
-	}
-	journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
-	var jErr error
-	if err := saveRotationJournal(opts.JournalPath, *journal); err != nil {
-		jErr = fmt.Errorf("persist rotation journal %q: %w", opts.JournalPath, err)
-		fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR %v\n", jErr)
-	}
-	return errors.Join(probeErr, rbErr, jErr)
+	var rbErr, jErr error
+	lockErr := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+		if cur := currentGenerationName(opts.DeviceCertsDir); journal.Generation != "" && cur != journal.Generation {
+			rbErr = fmt.Errorf("refusing rollback of %q: active generation is now %q", journal.Generation, cur)
+			fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR %s %v\n", label, rbErr)
+			return rbErr
+		}
+		rbErr = rollbackToGeneration(opts.DeviceCertsDir, prevGen)
+		if rbErr != nil {
+			// Keep FILES_INSTALLED (recoverable state); never report ROLLBACK_COMPLETED if rollback failed.
+			journal.State = JournalStateFilesInstalled
+			journal.LastError = fmt.Sprintf("%s rollback failed (%v): %v", label, rbErr, probeErr)
+			fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR %s rollback to %q failed: %v (probe error: %v)\n", label, prevGen, rbErr, probeErr)
+		} else {
+			journal.State = JournalStateRollbackCompleted
+			journal.LastError = fmt.Sprintf("%s rollback: %v", label, probeErr)
+			fmt.Fprintf(os.Stderr, "pki2 renewal: %s failed (%v); rolled back to %q\n", label, probeErr, prevGen)
+		}
+		journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
+		if err := saveRotationJournal(opts.JournalPath, *journal); err != nil {
+			jErr = fmt.Errorf("persist rotation journal %q: %w", opts.JournalPath, err)
+			fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR %v\n", jErr)
+		}
+		return nil
+	})
+	return errors.Join(probeErr, lockErr, rbErr, jErr)
 }
 
 // RecoverPendingRotation implements REQ-OLG-REN-07.3 cold-boot crash recovery:
@@ -286,10 +360,11 @@ func RecoverPendingRotation(journalPath, deviceCertsDir string, now time.Time) (
 		return nil, fmt.Errorf("parse rotation journal %q: %w", journalPath, err)
 	}
 	if journal.State == JournalStatePrepared || journal.State == JournalStateFilesInstalled {
-		if journal.PreviousGeneration != "" {
-			if rbErr := rollbackToGeneration(deviceCertsDir, journal.PreviousGeneration); rbErr != nil {
-				return &journal, rbErr
-			}
+		if strings.TrimSpace(journal.PreviousGeneration) == "" {
+			return &journal, fmt.Errorf("cannot recover interrupted rotation in state %q: previous_generation is empty", journal.State)
+		}
+		if rbErr := rollbackToGeneration(deviceCertsDir, journal.PreviousGeneration); rbErr != nil {
+			return &journal, rbErr
 		}
 		journal.State = JournalStateRollbackCompleted
 		journal.LastError = "recovered interrupted rotation on startup"
@@ -317,6 +392,11 @@ func rollbackToGeneration(deviceCertsDir, prevGen string) error {
 	if _, err := os.Stat(genDir); err != nil {
 		return fmt.Errorf("previous generation %q missing: %w", genDir, err)
 	}
+	for _, name := range []string{"operational.pem", "operational.ca", "key.pem"} {
+		if info, err := os.Stat(filepath.Join(genDir, name)); err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("previous generation %q missing required file %q", genDir, name)
+		}
+	}
 	currentLink := filepath.Join(deviceCertsDir, "current")
 	tmpCurrent := currentLink + ".rollback.tmp"
 	_ = os.Remove(tmpCurrent)
@@ -327,7 +407,7 @@ func rollbackToGeneration(deviceCertsDir, prevGen string) error {
 		_ = os.Remove(tmpCurrent)
 		return err
 	}
-	return nil
+	return syncDir(deviceCertsDir)
 }
 
 func saveRotationJournal(path string, j RotationJournal) error {

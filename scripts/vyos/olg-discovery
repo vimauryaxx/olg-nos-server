@@ -6,22 +6,29 @@ if [ -z "${interface:-}" ] || [ "${interface:-}" = "lo" ] || [ "${interface:-}" 
     return 0 2>/dev/null || exit 0
 fi
 
-# Resolve the authoritative WAN interface. If WAN identity cannot be established,
-# fail closed and do not publish discovery state from an unverified interface.
-expected_wan="${OLG_WAN_INTERFACE:-}"
-if [ -z "$expected_wan" ]; then
-    for map_file in "${OLG_INTERFACE_MAP_FILE:-/etc/olg/secrets/interface_map.json}" "/etc/ucentral/interface_map.json"; do
-        if [ -r "$map_file" ] && command -v jq >/dev/null 2>&1; then
-            expected_wan=$(jq -r '.wan_interface // .wan.interface // .wan_bridge // empty' "$map_file" 2>/dev/null || true)
-            if [ -n "$expected_wan" ]; then
-                break
-            fi
+# Resolve the authoritative WAN interface from interface_map.json (mappings[] with role="wan").
+# If the WAN port is enslaved to a bridge (e.g. br0), resolve the bridge master from sysfs.
+# If WAN identity cannot be established, fail closed and do not publish discovery state.
+expected_wan=""
+for map_file in "${OLG_INTERFACE_MAP_FILE:-/etc/olg/secrets/interface_map.json}" "/etc/ucentral/interface_map.json"; do
+    if [ -r "$map_file" ] && command -v jq >/dev/null 2>&1; then
+        expected_wan=$(jq -r 'first(.mappings[]? | select(.role == "wan") | .vyos_port) // empty' "$map_file" 2>/dev/null || true)
+        if [ -n "$expected_wan" ]; then
+            break
         fi
-    done
-fi
+    fi
+done
 
 if [ -z "$expected_wan" ]; then
     return 0 2>/dev/null || exit 0
+fi
+
+sys_net_dir="${OLG_SYS_CLASS_NET:-/sys/class/net}"
+if [ -e "${sys_net_dir}/${expected_wan}/master" ]; then
+    master_path=$(readlink "${sys_net_dir}/${expected_wan}/master" 2>/dev/null || true)
+    if [ -n "$master_path" ]; then
+        expected_wan=$(basename "$master_path")
+    fi
 fi
 
 if [ "${interface:-}" != "$expected_wan" ]; then

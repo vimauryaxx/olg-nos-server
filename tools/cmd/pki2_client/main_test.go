@@ -381,3 +381,84 @@ func TestPKI2ClientStatusCLI(t *testing.T) {
 		t.Fatalf("unexpected status report: %+v", rep)
 	}
 }
+
+func TestPKI2ClientCheckExpiryAuditOnly(t *testing.T) {
+	dir := t.TempDir()
+	deviceDir := filepath.Join(dir, "device-certs")
+	hostCfgPath := filepath.Join(dir, "config.json")
+	journalPath := filepath.Join(dir, "credential-generation.json")
+	if err := os.MkdirAll(deviceDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	_ = os.WriteFile(hostCfgPath, []byte(`{"est_url":"https://est.example.com/.well-known/est","environment":"production"}`), 0o444)
+
+	writeLeaf := func(notBefore, notAfter time.Time) {
+		caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		caTmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "Test CA"},
+			NotBefore:             time.Now().Add(-24 * time.Hour),
+			NotAfter:              time.Now().AddDate(5, 0, 0),
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
+		caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+		caCert, _ := x509.ParseCertificate(caDER)
+
+		leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		leafTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: "089798eeb450"},
+			NotBefore:    notBefore,
+			NotAfter:     notAfter,
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+		_ = os.WriteFile(filepath.Join(deviceDir, "operational.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o644)
+	}
+
+	// 1. Fresh cert + pending FILES_INSTALLED journal -> must NOT return OK (exit 1).
+	writeLeaf(time.Now().Add(-time.Hour), time.Now().AddDate(2, 0, 0))
+	_ = os.WriteFile(journalPath, []byte(`{"state":"FILES_INSTALLED","generation":"002","previous_generation":"001","participants":["operational.pem"]}`), 0o600)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"--mode", "check-expiry",
+		"--device-certs-dir", deviceDir,
+		"--host-config", hostCfgPath,
+		"--journal-file", journalPath,
+	}, &stdout, &stderr, stubInspector{})
+	if code == 0 || !strings.Contains(stderr.String(), "PENDING_ROTATION") {
+		t.Fatalf("expected PENDING_ROTATION non-zero exit, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 2. Expiring cert + COMMITTED journal -> reports RENEWAL_DUE and exits non-zero without rotating.
+	writeLeaf(time.Now().Add(-360*24*time.Hour), time.Now().Add(5*24*time.Hour))
+	_ = os.WriteFile(journalPath, []byte(`{"state":"COMMITTED","generation":"002","participants":["operational.pem"]}`), 0o600)
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"--mode", "check-expiry",
+		"--device-certs-dir", deviceDir,
+		"--host-config", hostCfgPath,
+		"--journal-file", journalPath,
+	}, &stdout, &stderr, stubInspector{})
+	if code == 0 || !strings.Contains(stdout.String(), "RENEWAL_DUE") {
+		t.Fatalf("expected RENEWAL_DUE non-zero exit, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 3. Fresh cert + COMMITTED journal -> returns 0 OK.
+	writeLeaf(time.Now().Add(-time.Hour), time.Now().AddDate(2, 0, 0))
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"--mode", "check-expiry",
+		"--device-certs-dir", deviceDir,
+		"--host-config", hostCfgPath,
+		"--journal-file", journalPath,
+	}, &stdout, &stderr, stubInspector{})
+	if code != 0 || !strings.Contains(stdout.String(), "OK:") {
+		t.Fatalf("expected OK exit 0, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}

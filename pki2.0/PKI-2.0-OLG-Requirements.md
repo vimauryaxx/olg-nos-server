@@ -749,13 +749,13 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
 ### Phase 5: Cloud Discovery & VyOS WAN DHCP Option Relay (REQ-OLG-DISC-05)
 
 * **REQ-OLG-DISC-05.1 (VyOS WAN DHCP Option Extraction, NATS Discovery Transport & State Validation):**
-  * In VyOS, a `dhclient` exit hook (`/etc/dhcp/dhclient-exit-hooks.d/olg-discovery`) executes on every `BOUND`, `RENEW`, `REBIND`, `EXPIRE`, or `RELEASE` event on WAN bridge `br0`.
-  * The hook parses CAPWAP Option 138 (IPv4) and Private Option 224 (FQDN string).
+  * In VyOS, a `dhclient` exit hook (`/etc/dhcp/dhclient-exit-hooks.d/olg-discovery`) executes on every `BOUND`, `RENEW`, `REBIND`, `EXPIRE`, or `RELEASE` event.
+  * The hook enforces fail-closed WAN interface filtering by resolving the authoritative WAN port from `interface_map.json` (`mappings[]` with `role == "wan"`) and following `/sys/class/net/<wan_port>/master` if bridged (never hardcoding `br0`). Events from non-WAN interfaces or when WAN identity cannot be resolved are ignored.
+  * The hook parses CAPWAP Option 138 (IPv4) and Private Option 224 (FQDN string) and writes `/run/olg/wan_dhcp_lease.json` (no `wan_interface` field is included in the payload).
   * `vyos-nats-agent` publishes structured lease data to NATS JetStream KV bucket `discovery_state` under key `wan_dhcp`:
     ```json
     {
       "event_type": "BOUND",
-      "wan_interface": "br0",
       "lease_ip": "203.0.113.15",
       "lease_expiry": 1789134000,
       "option_138": "198.51.100.10:15002",
@@ -793,7 +793,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
        - However, a retained record is not automatically a valid active lease. Before acting on `wan_dhcp`, `pki2_discovery` enforces:
          1. **Lifecycle Event Validation:** `event_type` must be `BOUND`, `RENEW`, or `REBIND`. If `event_type` is `EXPIRE` or `RELEASE`, the discovery daemon purges candidate endpoints and returns to `DISCOVER`.
          2. **Freshness & Expiry Audit:** Verifies `timestamp <= current_time < lease_expiry`. If `current_time >= lease_expiry`, the record is treated as stale/expired and discarded.
-         3. **Interface Binding Check:** Verifies `wan_interface == "br0"`.
+         3. **Authoritative WAN Filtering:** Enforced upstream by `olg-discovery` via `interface_map.json` + sysfs bridge master (no hardcoded `wan_interface` field in the KV payload).
          4. **Changed Endpoint Detection:** If `option_138` or `option_224` changed from the previous lease, triggers re-validation / reconnection.
 * **REQ-OLG-DISC-05.2 (Discovery State Machine & Priority Order):**
   The host discovery daemon (`/opt/olg/tools/pki2_discovery`) implements the 5-state FSM:
@@ -812,17 +812,12 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
        2. Enter an exponential backoff retry loop (10s $\rightarrow$ 300s) attempting to resolve and reach the EST server (via CAA or Birth Issuer fallback).
        3. Continue evaluating local candidate discovery mechanisms (DHCP Option 138/224, Flash gateway, local FQDN) to detect whether a local enterprise controller or private EST endpoint is advertised.
        4. Transition to CDS queries **only after** EST `simpleenroll` successfully completes and delivers `operational.pem` and `operational.ca`.
-* **REQ-OLG-DISC-05.3 (Option 138 TLS Security & Field Compatibility Policy):**
-  * **Upstream Reality & Field Compatibility Challenge:** In many existing OpenWiFi and MangoCloud deployments, Option 138 delivers raw IP addresses, but cloud gateway TLS certificates are issued only for FQDNs or wildcards, lacking an `iPAddress` Subject Alternative Name (SAN). Blindly enforcing strict IP-SAN validation would immediately break existing field deployments upon upgrade to OLG.
-  * **Two-Tier Security Policy:**
-    1. **Strict Production Policy (Default):**
-       - TLS server certificates must be verified against the discovered endpoint. For Option 138 IP endpoints, the server certificate must include a matching `iPAddress` SAN.
-       - Alternatively, enterprise deployments should utilize DHCP Option 224 (FQDN), enabling standard DNS hostname validation.
-       - If the certificate lacks a matching IP SAN, connection is refused.
-    2. **Field / Legacy Compatibility Policy (`allow_insecure_ip_discovery: true`):**
-       - To preserve operational continuity in deployments with FQDN-only certificates, administrators can explicitly configure `allow_insecure_ip_discovery: true` in `/etc/olg/hardware-profile.json` or `/etc/olg/client/config.json`.
-       - When enabled, `hostname_validate: 0` is passed to `ucentral-client` (matching upstream OpenWiFi behavior), but the system emits an audible warning in logs (`SECURITY_WARNING: TLS hostname validation bypassed for Option 138 IP discovery`).
-       - Automatic or silent fallback to unverified TLS is strictly prohibited—any bypass requires deliberate, auditable configuration.
+* **REQ-OLG-DISC-05.3 (Option 138 Strict TLS Verification Policy):**
+  * **Strict Verification Only (No Bypass):**
+    - TLS server certificates must be strictly verified (TLS 1.2+, CA chain, validity window, `ServerAuth` EKU, and endpoint identity) for all discovered endpoints, including DHCP Option 138.
+    - For Option 138 IP endpoints, the server certificate must include a matching `iPAddress` SAN. If it lacks a matching IP SAN, the connection is refused.
+    - Enterprise deployments using FQDN-only certificates must use DHCP Option 224 (FQDN), DNS, or CDS so standard DNS hostname verification applies.
+    - TLS hostname/IP-SAN bypass (`BypassIPValidation`, `allow_insecure_ip_discovery`, `hostname_validate: 0`) is explicitly **not supported**.
 
 ---
 

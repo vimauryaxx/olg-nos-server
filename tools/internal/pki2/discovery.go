@@ -24,6 +24,8 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
+var errDiscoveryDeferredByLifecycle = errors.New("discovery deferred: lifecycle authorization not ready")
+
 // DiscoveryState represents the 5-state Cloud Discovery FSM (REQ-DISC-01).
 type DiscoveryState string
 
@@ -77,6 +79,7 @@ type DiscoveryStateRecord struct {
 	OfflineSince        string              `json:"offline_since,omitempty"`
 	LastLeaseOption138  string              `json:"last_lease_option_138,omitempty"`
 	LastLeaseOption224  string              `json:"last_lease_option_224,omitempty"`
+	LastLeaseExpiry     int64               `json:"last_lease_expiry,omitempty"`
 	AttemptedCandidates []string            `json:"attempted_candidates,omitempty"`
 	UpdatedAt           string              `json:"updated_at"`
 }
@@ -107,6 +110,7 @@ type DiscoveryOptions struct {
 	VerifyOperationalCreds func(now time.Time) error
 	QueryCDS               func(ctx context.Context, serial string) (string, error)
 	ApplyCandidate         func(ctx context.Context, candidate DiscoveryCandidate) error
+	ClearCandidate         func(ctx context.Context) error
 	CheckControllerOnline  func(ctx context.Context, candidate DiscoveryCandidate) (bool, error)
 }
 
@@ -244,6 +248,9 @@ func FetchNATSBufferedDHCPLease(ctx context.Context, serverURL, credsPath, caPat
 	}
 	entry, err := kv.Get(ctx, DefaultDiscoveryLeaseKey)
 	if err != nil {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("get %s.%s: %w", DefaultDiscoveryBucket, DefaultDiscoveryLeaseKey, err)
 	}
 	var lease WANDHCPLease
@@ -268,10 +275,16 @@ func ValidateEndpointTLSConfig(candidate DiscoveryCandidate, serverCAs *x509.Cer
 
 // ResolveDiscoveryCandidates evaluates discovery sources in strict REQ-DISC-02 / REQ-OLG-DISC-05.2 priority.
 func ResolveDiscoveryCandidates(ctx context.Context, opts DiscoveryOptions) ([]DiscoveryCandidate, bool, *WANDHCPLease, error) {
+	cands, estPending, lease, _, err := resolveDiscoveryCandidatesWithLeaseStatus(ctx, opts, true)
+	return cands, estPending, lease, err
+}
+
+func resolveDiscoveryCandidatesWithLeaseStatus(ctx context.Context, opts DiscoveryOptions, includeCDS bool) ([]DiscoveryCandidate, bool, *WANDHCPLease, error, error) {
 	opts = opts.withDefaults()
 	now := opts.Now().UTC()
 	var candidates []DiscoveryCandidate
 	var validLease *WANDHCPLease
+	var leaseReadErr error
 
 	appendIfValid := func(c DiscoveryCandidate) {
 		normalized, _, err := normalizeCandidateURL(c.Endpoint)
@@ -283,7 +296,12 @@ func ResolveDiscoveryCandidates(ctx context.Context, opts DiscoveryOptions) ([]D
 	}
 
 	// 1. DHCP Options 224 / 138 via NATS KV discovery_state.
-	if lease, err := opts.ReadDHCPLease(ctx); err == nil && ValidateWANDHCPLease(lease, now) == nil {
+	// Distinguish valid active lease, confirmed absence/withdrawal/expiry (leaseReadErr==nil, validLease==nil),
+	// and transient KV read failure (leaseReadErr!=nil).
+	lease, rErr := opts.ReadDHCPLease(ctx)
+	if rErr != nil {
+		leaseReadErr = rErr
+	} else if lease != nil && ValidateWANDHCPLease(lease, now) == nil {
 		validLease = lease
 		if ep := strings.TrimSpace(lease.Option224); ep != "" {
 			appendIfValid(DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: ep})
@@ -308,17 +326,20 @@ func ResolveDiscoveryCandidates(ctx context.Context, opts DiscoveryOptions) ([]D
 	}
 
 	// 4. Cloud Discovery Service (CDS) Redirector — strictly gated on valid operational credentials.
+	if !includeCDS {
+		return candidates, false, validLease, leaseReadErr, nil
+	}
 	if err := opts.VerifyOperationalCreds(now); err != nil {
 		// EST_BOOTSTRAP_PENDING: operational credentials absent/invalid; block CDS queries completely.
-		return candidates, true, validLease, nil
+		return candidates, true, validLease, leaseReadErr, nil
 	}
 
 	if cdsEP, err := opts.QueryCDS(ctx, opts.Serial); err != nil {
-		return candidates, false, validLease, fmt.Errorf("CDS query failed: %w", err)
+		return candidates, false, validLease, leaseReadErr, fmt.Errorf("CDS query failed: %w", err)
 	} else if strings.TrimSpace(cdsEP) != "" {
 		appendIfValid(DiscoveryCandidate{Source: "cds", Endpoint: strings.TrimSpace(cdsEP)})
 	}
-	return candidates, false, validLease, nil
+	return candidates, false, validLease, leaseReadErr, nil
 }
 
 // StepDiscoveryFSM advances the 5-state discovery FSM by one step and persists discovery.state.json.
@@ -331,29 +352,23 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 	next := *rec
 	next.UpdatedAt = now.Format(time.RFC3339)
 
-	candidates, estPending, lease, err := ResolveDiscoveryCandidates(ctx, opts)
+	// Resolve local candidates only first so healthy ONLINE/VALIDATING/local-selected states
+	// never hammer CDS every poll tick. CDS is queried lazily only in DISCOVER/ORPHAN after all
+	// higher-priority local candidates are absent or exhausted.
+	candidates, estPending, lease, leaseReadErr, err := resolveDiscoveryCandidatesWithLeaseStatus(ctx, opts, false)
 	next.ESTBootstrapPending = estPending
 	if err != nil {
 		next.LastError = err.Error()
 	}
 
-	// Detect changed DHCP Option 138/224 endpoint -> trigger re-discovery/re-validation.
-	if lease != nil && (lease.Option138 != rec.LastLeaseOption138 || lease.Option224 != rec.LastLeaseOption224) {
-		next.LastLeaseOption138 = lease.Option138
-		next.LastLeaseOption224 = lease.Option224
-		next.AttemptedCandidates = nil
-		if next.State == DiscoveryStateValidating || next.State == DiscoveryStateOnline || next.State == DiscoveryStateOffline {
-			next.State = DiscoveryStateDiscover
-			next.Candidate = nil
-			next.OfflineSince = ""
-			next.ValidatingSince = ""
-		}
-	} else if lease == nil && (rec.LastLeaseOption138 != "" || rec.LastLeaseOption224 != "") {
-		// Lease expired/released: purge DHCP candidate if currently active.
+	purgedDHCP := false
+	purgeActiveDHCP := func() {
 		next.LastLeaseOption138 = ""
 		next.LastLeaseOption224 = ""
+		next.LastLeaseExpiry = 0
 		next.AttemptedCandidates = nil
 		if next.Candidate != nil && (next.Candidate.Source == "dhcp_option_138" || next.Candidate.Source == "dhcp_option_224") {
+			purgedDHCP = true
 			next.State = DiscoveryStateDiscover
 			next.Candidate = nil
 			next.OfflineSince = ""
@@ -361,11 +376,74 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 		}
 	}
 
+	// Detect changed DHCP Option 138/224 endpoint, transient KV read errors, or confirmed withdrawal/expiry.
+	if lease != nil {
+		next.LastLeaseExpiry = lease.LeaseExpiry
+		if lease.Option138 != rec.LastLeaseOption138 || lease.Option224 != rec.LastLeaseOption224 {
+			next.LastLeaseOption138 = lease.Option138
+			next.LastLeaseOption224 = lease.Option224
+			next.AttemptedCandidates = nil
+			if next.State == DiscoveryStateValidating || next.State == DiscoveryStateOnline || next.State == DiscoveryStateOffline {
+				next.State = DiscoveryStateDiscover
+				next.Candidate = nil
+				next.OfflineSince = ""
+				next.ValidatingSince = ""
+			}
+		}
+	} else if leaseReadErr != nil {
+		// Transient NATS KV read error: retain the active DHCP lease until its original expiry
+		// without extending LastLeaseExpiry. Purge only if that original expiry has passed.
+		if rec.LastLeaseExpiry > 0 && now.Unix() >= rec.LastLeaseExpiry {
+			purgeActiveDHCP()
+		} else if next.LastError == "" {
+			next.LastError = fmt.Sprintf("transient DHCP KV read error (retaining active lease): %v", leaseReadErr)
+		}
+	} else if rec.LastLeaseOption138 != "" || rec.LastLeaseOption224 != "" || rec.LastLeaseExpiry != 0 {
+		// Confirmed withdrawal (EXPIRE/RELEASE), missing key, or expired lease: purge DHCP candidate.
+		purgeActiveDHCP()
+	}
+
 	switch next.State {
 	case DiscoveryStateDiscover, DiscoveryStateOrphan:
+		// Check whether any local candidate has not yet been attempted in this cycle.
+		hasUnattemptedLocal := false
+		if len(candidates) > 0 {
+			seen := make(map[string]struct{}, len(next.AttemptedCandidates))
+			for _, k := range next.AttemptedCandidates {
+				seen[k] = struct{}{}
+			}
+			for _, c := range candidates {
+				if _, ok := seen[candidateKey(c)]; !ok {
+					hasUnattemptedLocal = true
+					break
+				}
+			}
+		}
+		if !hasUnattemptedLocal {
+			if vErr := opts.VerifyOperationalCreds(now); vErr != nil {
+				estPending = true
+				next.ESTBootstrapPending = true
+			} else if cdsEP, qErr := opts.QueryCDS(ctx, opts.Serial); qErr != nil {
+				err = fmt.Errorf("CDS query failed: %w", qErr)
+				next.LastError = err.Error()
+			} else if strings.TrimSpace(cdsEP) != "" {
+				if normalized, _, nErr := normalizeCandidateURL(strings.TrimSpace(cdsEP)); nErr == nil {
+					candidates = append(candidates, DiscoveryCandidate{Source: "cds", Endpoint: normalized})
+				}
+			}
+		}
 		if len(candidates) == 0 {
 			next.State = DiscoveryStateDiscover
 			next.AttemptedCandidates = nil
+			if purgedDHCP && opts.ClearCandidate != nil {
+				if clearErr := opts.ClearCandidate(ctx); clearErr != nil {
+					next.LastError = fmt.Sprintf("clear withdrawn DHCP controller: %v", clearErr)
+					if saveErr := saveDiscoveryState(opts.DiscoveryStatePath, next); saveErr != nil {
+						return &next, errors.Join(clearErr, fmt.Errorf("save discovery state: %w", saveErr))
+					}
+					return &next, clearErr
+				}
+			}
 			if estPending {
 				next.LastError = "EST_BOOTSTRAP_PENDING: operational credentials unavailable; CDS blocked"
 			} else if err != nil {
@@ -373,7 +451,9 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 			} else {
 				next.LastError = "no discovery candidates available"
 			}
-			_ = saveDiscoveryState(opts.DiscoveryStatePath, next)
+			if saveErr := saveDiscoveryState(opts.DiscoveryStatePath, next); saveErr != nil {
+				return &next, fmt.Errorf("save discovery state: %w", saveErr)
+			}
 			return &next, nil
 		}
 		cand, resetAttempted := selectNextCandidate(candidates, next.AttemptedCandidates)
@@ -382,10 +462,14 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 		}
 		if opts.ApplyCandidate != nil {
 			if applyErr := opts.ApplyCandidate(ctx, cand); applyErr != nil {
-				next.AttemptedCandidates = markCandidateAttempted(next.AttemptedCandidates, cand)
+				if !errors.Is(applyErr, errDiscoveryDeferredByLifecycle) {
+					next.AttemptedCandidates = markCandidateAttempted(next.AttemptedCandidates, cand)
+				}
 				next.State = DiscoveryStateDiscover
 				next.LastError = fmt.Sprintf("apply discovery candidate %q: %v", cand.Endpoint, applyErr)
-				_ = saveDiscoveryState(opts.DiscoveryStatePath, next)
+				if saveErr := saveDiscoveryState(opts.DiscoveryStatePath, next); saveErr != nil {
+					return &next, errors.Join(applyErr, fmt.Errorf("save discovery state: %w", saveErr))
+				}
 				return &next, applyErr
 			}
 		}
@@ -650,10 +734,10 @@ func normalizeCandidateURL(endpoint string) (string, string, error) {
 // and restarts the running ucentral-client container under the shared PKI lifecycle lock.
 // If PKI lifecycle has blocked cloud onboarding or credentials are not ready, config updates and restarts are refused.
 func DefaultApplyDiscoveryCandidate(ctx context.Context, configPath, composeFile string, candidate DiscoveryCandidate) error {
-	return applyDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath, DefaultCloudStatePath, candidate)
+	return applyDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath, DefaultCloudStatePath, DefaultRebootRequiredPath, candidate)
 }
 
-func applyDiscoveryCandidateSerialized(ctx context.Context, configPath, composeFile, lockPath, cloudStatePath string, candidate DiscoveryCandidate) error {
+func applyDiscoveryCandidateSerialized(ctx context.Context, configPath, composeFile, lockPath, cloudStatePath, rebootMarkerPath string, candidate DiscoveryCandidate) error {
 	targetURL, hostName, err := normalizeCandidateURL(candidate.Endpoint)
 	if err != nil {
 		return err
@@ -662,7 +746,7 @@ func applyDiscoveryCandidateSerialized(ctx context.Context, configPath, composeF
 		lockPath = DefaultLifecycleLockPath
 	}
 	return withAuthLock(lockPath, 10*time.Second, func() error {
-		if err := checkLifecycleAllowsDiscoveryApply(cloudStatePath); err != nil {
+		if err := checkLifecycleAllowsDiscoveryApply(cloudStatePath, rebootMarkerPath); err != nil {
 			return err
 		}
 		raw, err := os.ReadFile(configPath)
@@ -725,26 +809,94 @@ func applyDiscoveryCandidateSerialized(ctx context.Context, configPath, composeF
 	})
 }
 
-func checkLifecycleAllowsDiscoveryApply(cloudStatePath string) error {
+// DefaultClearDiscoveryCandidate clears `cloud.url` and `cloud.tls.server_name` in config.json
+// and stops ucentral-client under the shared PKI lifecycle lock when a DHCP lease is withdrawn
+// and no fallback candidate is available. Local VyOS routing is untouched.
+func DefaultClearDiscoveryCandidate(ctx context.Context, configPath, composeFile string) error {
+	return clearDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath)
+}
+
+func clearDiscoveryCandidateSerialized(ctx context.Context, configPath, composeFile, lockPath string) error {
+	if strings.TrimSpace(lockPath) == "" {
+		lockPath = DefaultLifecycleLockPath
+	}
+	return withAuthLock(lockPath, 10*time.Second, func() error {
+		if strings.TrimSpace(configPath) != "" {
+			raw, err := os.ReadFile(configPath)
+			if err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("read ucentral config %q: %w", configPath, err)
+			}
+			if err == nil {
+				var cfg map[string]any
+				if err := json.Unmarshal(raw, &cfg); err != nil {
+					return fmt.Errorf("parse ucentral config %q: %w", configPath, err)
+				}
+				changed := false
+				if cloudMap, ok := cfg["cloud"].(map[string]any); ok {
+					if curURL, _ := cloudMap["url"].(string); curURL != "" {
+						delete(cloudMap, "url")
+						changed = true
+					}
+					if tlsMap, ok := cloudMap["tls"].(map[string]any); ok {
+						if curSN, _ := tlsMap["server_name"].(string); curSN != "" {
+							delete(tlsMap, "server_name")
+							changed = true
+						}
+					}
+				}
+				if changed {
+					updated, err := json.MarshalIndent(cfg, "", "  ")
+					if err != nil {
+						return err
+					}
+					if err := writeAtomicFile(configPath, append(updated, '\n'), 0o600); err != nil {
+						return fmt.Errorf("write cleared ucentral config %q: %w", configPath, err)
+					}
+				}
+			}
+		}
+
+		if strings.TrimSpace(composeFile) != "" {
+			st, iErr := inspectDockerUCentral(ctx, composeFile, 5*time.Second)
+			if iErr != nil {
+				return fmt.Errorf("inspect ucentral-client before stop: %w", iErr)
+			}
+			if st != nil && st.Running {
+				sCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				if out, sErr := exec.CommandContext(sCtx, "docker", "compose", "-f", composeFile, "stop", "ucentral-client").CombinedOutput(); sErr != nil {
+					return fmt.Errorf("stop ucentral-client after DHCP withdrawal: %w (%s)", sErr, strings.TrimSpace(string(out)))
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func checkLifecycleAllowsDiscoveryApply(cloudStatePath, rebootMarkerPath string) error {
+	if strings.TrimSpace(rebootMarkerPath) != "" {
+		if _, err := os.Stat(rebootMarkerPath); err == nil {
+			return fmt.Errorf("%w: blocked by reboot-required/reset marker %q", errDiscoveryDeferredByLifecycle, rebootMarkerPath)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("%w: stat reboot-required marker %q: %v", errDiscoveryDeferredByLifecycle, rebootMarkerPath, err)
+		}
+	}
 	if strings.TrimSpace(cloudStatePath) == "" {
 		return nil
 	}
 	raw, err := os.ReadFile(cloudStatePath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("discovery: read lifecycle cloud state %q: %w", cloudStatePath, err)
+		return fmt.Errorf("%w: read lifecycle cloud state %q: %v", errDiscoveryDeferredByLifecycle, cloudStatePath, err)
 	}
 	var cs CloudStateRecord
 	if err := json.Unmarshal(raw, &cs); err != nil {
-		return fmt.Errorf("discovery: parse lifecycle cloud state %q: %w", cloudStatePath, err)
+		return fmt.Errorf("%w: parse lifecycle cloud state %q: %v", errDiscoveryDeferredByLifecycle, cloudStatePath, err)
 	}
 	if cs.State == CloudStateEnrollmentBlocked || cs.State == CloudStateIsolationFailure {
-		return fmt.Errorf("discovery: blocked by PKI lifecycle state %q", cs.State)
+		return fmt.Errorf("%w: blocked by PKI lifecycle state %q", errDiscoveryDeferredByLifecycle, cs.State)
 	}
-	if cs.CredentialsState != "" && cs.CredentialsState != CloudStateCredentialsReady {
-		return fmt.Errorf("discovery: operational credentials not ready (credentials_state=%q)", cs.CredentialsState)
+	if cs.CredentialsState != CloudStateCredentialsReady {
+		return fmt.Errorf("%w: operational credentials not ready (credentials_state=%q)", errDiscoveryDeferredByLifecycle, cs.CredentialsState)
 	}
 	return nil
 }

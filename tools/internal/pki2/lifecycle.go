@@ -139,6 +139,7 @@ type LifecycleOptions struct {
 	LifecycleLockPath  string
 	AuthLockPath       string
 	UCentralAuthPath   string
+	JournalPath        string
 
 	ESTURL            string
 	HostConfigPath    string
@@ -393,6 +394,21 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 			UpdatedAt: now.Format(time.RFC3339),
 		})
 		return false, backoff, failureAttempt + 1, retErr
+	}
+
+	// Reconcile any interrupted credential rotation BEFORE authorizing or starting ucentral-client.
+	journalPath := firstNonEmpty(opts.JournalPath, DefaultJournalPath)
+	if _, recErr := RecoverPendingRotation(journalPath, deviceDir, now); recErr != nil {
+		_ = os.Remove(opts.UCentralAuthPath)
+		reason := fmt.Sprintf("ROTATION_RECOVERY_FAILED: %v", recErr)
+		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+			State:     CloudStateEnrollmentBlocked,
+			Serial:    bootCtx.Serial,
+			LastError: reason,
+			Permanent: true,
+			UpdatedAt: now.Format(time.RFC3339),
+		})
+		return true, 0, failureAttempt, fmt.Errorf("lifecycle: %s", reason)
 	}
 
 	credsValid := verifyInstalledOperationalAndConsumerPaths(opts, factoryDir, deviceDir, opCAPath, bootCtx.Serial, now) == nil

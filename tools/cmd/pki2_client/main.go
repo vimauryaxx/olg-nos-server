@@ -39,6 +39,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	cloudStatePath := fs.String("cloud-state", pki2.DefaultCloudStatePath, "Cloud onboarding state path")
 	rebootReqPath := fs.String("reboot-required", pki2.DefaultRebootRequiredPath, "Reset reboot-required marker path")
 	lifecycleLockPath := fs.String("lifecycle-lock", pki2.DefaultLifecycleLockPath, "Lifecycle worker lock path")
+	journalPath := fs.String("journal-file", pki2.DefaultJournalPath, "Rotation transaction journal path")
 	composeFile := fs.String("compose-file", pki2.DefaultComposeFilePath, "Docker Compose file path")
 	estURL := fs.String("est-url", "", "Override EST server URL or host:port")
 	envFlag := fs.String("env", "", "Effective PKI environment (production, qa, development)")
@@ -64,7 +65,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	case "status":
 		return runStatusMode(*localStatePath, *cloudStatePath, *output, stdout, stderr)
 	case "check-expiry":
-		return runCheckExpiryMode(*estURL, *hostCfgPath, *factoryDir, *deviceCertsDir, *operationalCA, *envFlag, *skipEgress, *output, stdout, stderr)
+		return runCheckExpiryMode(*hostCfgPath, *deviceCertsDir, *journalPath, *envFlag, *output, stdout, stderr)
 	case "recover-rotation":
 		return runRecoverRotationMode(*deviceCertsDir, stdout, stderr)
 	case "verify-factory":
@@ -355,12 +356,39 @@ func runStatusMode(localStatePath, cloudStatePath, output string, stdout, stderr
 	return 0
 }
 
-func runCheckExpiryMode(estURL, hostCfgPath, factoryDir, deviceCertsDir, operationalCA, envFlag string, skipEgress bool, output string, stdout, stderr io.Writer) int {
+// runCheckExpiryMode runs in audit-only mode until Phase 6 consumer probes (ProbeUCentral and
+// ProbeGuestReadiness) are wired. It checks for unresolved rotation transactions before the expiry
+// fast path and reports RENEWAL_DUE without switching active credentials when renewal is needed.
+func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, envFlag, output string, stdout, stderr io.Writer) int {
 	effectiveEnv, err := resolveEffectiveEnvironment(hostCfgPath, envFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", pki2.ErrCodeEnvironmentMismatch, err)
 		return 1
 	}
+
+	// Reconcile / surface pending rotation transactions before the expiry fast path so an
+	// unresolved PREPARED or FILES_INSTALLED journal is never masked by a fresh certificate.
+	if strings.TrimSpace(journalPath) != "" {
+		if raw, readErr := os.ReadFile(journalPath); readErr == nil {
+			var journal pki2.RotationJournal
+			if uErr := json.Unmarshal(raw, &journal); uErr != nil {
+				fmt.Fprintf(stderr, "pki2_client: check-expiry: invalid rotation journal %q: %v\n", journalPath, uErr)
+				return 1
+			}
+			if journal.State == pki2.JournalStatePrepared || journal.State == pki2.JournalStateFilesInstalled {
+				if strings.EqualFold(strings.TrimSpace(output), "json") {
+					_ = json.NewEncoder(stdout).Encode(journal)
+				} else {
+					fmt.Fprintf(stderr, "PENDING_ROTATION: generation=%s state=%s last_error=%s\n", journal.Generation, journal.State, journal.LastError)
+				}
+				return 1
+			}
+		} else if !os.IsNotExist(readErr) {
+			fmt.Fprintf(stderr, "pki2_client: check-expiry: read rotation journal %q: %v\n", journalPath, readErr)
+			return 1
+		}
+	}
+
 	exp, err := pki2.CheckOperationalExpiry(deviceCertsDir, effectiveEnv, time.Now().UTC())
 	if err != nil {
 		fmt.Fprintf(stderr, "pki2_client: check-expiry: %v\n", err)
@@ -374,25 +402,12 @@ func runCheckExpiryMode(estURL, hostCfgPath, factoryDir, deviceCertsDir, operati
 		}
 		return 0
 	}
-	journal, err := pki2.RotateOperationalCredentials(context.Background(), pki2.RenewalOptions{
-		ESTURL:            estURL,
-		HostConfigPath:    hostCfgPath,
-		FactoryDir:        factoryDir,
-		DeviceCertsDir:    deviceCertsDir,
-		OperationalCAPath: operationalCA,
-		HostEnvironment:   effectiveEnv,
-		SkipEgressCheck:   skipEgress,
-	})
-	if err != nil {
-		fmt.Fprintf(stderr, "pki2_client: rotation failed: %v\n", err)
-		return 1
-	}
 	if strings.EqualFold(strings.TrimSpace(output), "json") {
-		_ = json.NewEncoder(stdout).Encode(journal)
+		_ = json.NewEncoder(stdout).Encode(exp)
 	} else {
-		fmt.Fprintf(stdout, "ROTATED: generation=%s state=%s\n", journal.Generation, journal.State)
+		fmt.Fprintf(stdout, "RENEWAL_DUE: operational certificate expires %s (%s remaining); automated rotation awaiting consumer probes\n", exp.NotAfter, exp.Remaining.Round(time.Second))
 	}
-	return 0
+	return 1
 }
 
 func runRecoverRotationMode(deviceCertsDir string, stdout, stderr io.Writer) int {

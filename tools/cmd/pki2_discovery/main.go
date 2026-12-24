@@ -80,6 +80,9 @@ func runCLI(args []string) int {
 			ApplyCandidate: func(cCtx context.Context, cand pki2.DiscoveryCandidate) error {
 				return pki2.DefaultApplyDiscoveryCandidate(cCtx, *clientCfgPath, activeCompose, cand)
 			},
+			ClearCandidate: func(cCtx context.Context) error {
+				return pki2.DefaultClearDiscoveryCandidate(cCtx, *clientCfgPath, activeCompose)
+			},
 			CheckControllerOnline: func(cCtx context.Context, cand pki2.DiscoveryCandidate) (bool, error) {
 				return pki2.DefaultCheckUCentralControllerOnline(cCtx, activeCompose, *clientCfgPath, cand)
 			},

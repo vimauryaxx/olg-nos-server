@@ -25,12 +25,37 @@ const DefaultOperationalRootsPath = "/usr/share/olg/pki2/operational_roots.ca"
 // Legacy/disabled runtime modes are not supported; PKI 2.0 is always enforced.
 type PKI2Config struct {
 	ESTURL      string      `json:"est_url"`
+	CDSURL      string      `json:"cds_url,omitempty"`
 	Environment Environment `json:"environment,omitempty"`
 }
 
 type rawPKI2Config struct {
 	ESTURL      *string `json:"est_url"`
+	CDSURL      *string `json:"cds_url"`
 	Environment *string `json:"environment"`
+}
+
+// ValidateCDSBaseURL validates and normalizes a build-configured CDS base URL.
+// Contract: cds_url must be https://<host[:port]>[/<path>] with no embedded credentials,
+// query string, or fragment (normalized without trailing slash).
+func ValidateCDSBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("cds_url cannot be empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Hostname()) == "" {
+		return "", fmt.Errorf("invalid cds_url %q (must be https://<host[:port]>/<path>)", trimmed)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("invalid cds_url %q (embedded credentials not permitted)", trimmed)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("invalid cds_url %q (query/fragment not permitted)", trimmed)
+	}
+	u.Scheme = "https"
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u.String(), nil
 }
 
 // ValidateESTBaseURL validates and normalizes an RFC 7030 EST base URL.
@@ -114,6 +139,14 @@ func LoadPKI2Config(path string) (*PKI2Config, error) {
 
 	cfg := &PKI2Config{
 		ESTURL: normURL,
+	}
+
+	if raw.CDSURL != nil {
+		normCDS, err := ValidateCDSBaseURL(*raw.CDSURL)
+		if err != nil {
+			return nil, fmt.Errorf("pki2: runtime config %q: %w", path, err)
+		}
+		cfg.CDSURL = normCDS
 	}
 
 	if raw.Environment != nil {

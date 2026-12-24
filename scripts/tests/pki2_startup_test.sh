@@ -510,4 +510,35 @@ if pki2_enroll_operational "$TMP_DIR/pki2_fail" "$TMP_DIR/pki2.json" "$FACTORY_M
   exit 1
 fi
 
+# 14. Phase 5 Finding 5: olg-discovery must fail closed when WAN identity is unset or non-WAN
+DISC_STATE_DIR="$TMP_DIR/disc_state"
+mkdir -p "$DISC_STATE_DIR"
+OLG_STATE_DIR="$DISC_STATE_DIR" OLG_INTERFACE_MAP_FILE="$TMP_DIR/missing_map.json" OLG_WAN_INTERFACE="" \
+  interface=br0 reason=BOUND new_ip_address=192.0.2.10 new_option_224="gw.example.com:15002" \
+  sh "$REPO_ROOT/scripts/vyos/olg-discovery"
+if [ -e "$DISC_STATE_DIR/wan_dhcp_lease.json" ]; then
+  echo "FAIL: olg-discovery must not write lease when WAN identity is unset" >&2
+  exit 1
+fi
+OLG_STATE_DIR="$DISC_STATE_DIR" OLG_WAN_INTERFACE="eth9" \
+  interface=br1 reason=BOUND new_ip_address=192.0.2.11 new_option_224="rogue.example.com:15002" \
+  sh "$REPO_ROOT/scripts/vyos/olg-discovery"
+if [ -e "$DISC_STATE_DIR/wan_dhcp_lease.json" ]; then
+  echo "FAIL: olg-discovery must reject non-WAN DHCP events" >&2
+  exit 1
+fi
+OLG_STATE_DIR="$DISC_STATE_DIR" OLG_WAN_INTERFACE="eth9" \
+  interface=eth9 reason=BOUND new_ip_address=192.0.2.12 new_option_224="good.example.com:15002" \
+  sh "$REPO_ROOT/scripts/vyos/olg-discovery"
+if [ ! -f "$DISC_STATE_DIR/wan_dhcp_lease.json" ] || ! grep -q "good.example.com:15002" "$DISC_STATE_DIR/wan_dhcp_lease.json"; then
+  echo "FAIL: olg-discovery must write lease for valid WAN interface" >&2
+  exit 1
+fi
+
+# 15. Phase 5 Finding 6: discovery_state bucket failure must not exit startup_node.sh
+if grep -A 8 'bucket "discovery_state"' "$REPO_ROOT/scripts/startup_node.sh" | grep -q 'exit 1'; then
+  echo "FAIL: startup_node.sh must not abort local startup if discovery_state bucket provisioning fails" >&2
+  exit 1
+fi
+
 echo "PASS: pki2_startup_test.sh"

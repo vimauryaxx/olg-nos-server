@@ -160,5 +160,6 @@ host:
 pki2:
   environment: "production"
   est_url: "https://est.production.openlan.example/.well-known/est"
+  cds_url: "https://discovery.production.openlan.example/v1/devices"
   manufacturing_pubkey: "config/pki2/manufacturing_root.pub"
   pki2_supported: true

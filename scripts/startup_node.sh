@@ -1077,8 +1077,7 @@ if ! "$KV_INIT_BIN" \
     --ca "$CERTS_DIR/ca.crt" \
     --bucket "discovery_state" \
     --ensure-bucket; then
-  log_error "Failed to provision NATS KV bucket 'discovery_state'."
-  exit 1
+  log_warn "Failed to provision cloud discovery KV bucket 'discovery_state'; continuing local VyOS startup with discovery degraded."
 fi
 log_info "VyOS declarative state seeded into NATS KV [OK]."
 

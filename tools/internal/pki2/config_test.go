@@ -35,6 +35,17 @@ func TestLoadPKI2Config(t *testing.T) {
 		}
 	})
 
+	t.Run("valid config with est_url and cds_url", func(t *testing.T) {
+		p := writeTempFile(t, "config.json", []byte(`{"est_url":"https://est.example.com/.well-known/est","cds_url":"https://discovery.example.com/v1/devices/","environment":"production"}`))
+		cfg, err := LoadPKI2Config(p)
+		if err != nil {
+			t.Fatalf("LoadPKI2Config valid with cds_url: %v", err)
+		}
+		if cfg.CDSURL != "https://discovery.example.com/v1/devices" {
+			t.Fatalf("expected normalized cds_url, got %q", cfg.CDSURL)
+		}
+	})
+
 	invalidCases := []struct {
 		name string
 		body string
@@ -43,6 +54,10 @@ func TestLoadPKI2Config(t *testing.T) {
 		{name: "malformed json", body: "{bad"},
 		{name: "missing est_url", body: `{"environment":"production"}`},
 		{name: "empty est_url", body: `{"est_url":"  "}`},
+		{name: "empty cds_url", body: `{"est_url":"https://est.example.com/.well-known/est","cds_url":"  "}`},
+		{name: "non-https cds_url", body: `{"est_url":"https://est.example.com/.well-known/est","cds_url":"http://discovery.example.com/v1/devices"}`},
+		{name: "cds_url with credentials", body: `{"est_url":"https://est.example.com/.well-known/est","cds_url":"https://user:pass@discovery.example.com/v1/devices"}`},
+		{name: "cds_url with query", body: `{"est_url":"https://est.example.com/.well-known/est","cds_url":"https://discovery.example.com/v1/devices?foo=bar"}`},
 		{name: "non-https est_url", body: `{"est_url":"http://est.example.com/.well-known/est"}`},
 		{name: "origin-only est_url", body: `{"est_url":"https://est.example.com"}`},
 		{name: "non-est path est_url", body: `{"est_url":"https://est.example.com/random/path"}`},

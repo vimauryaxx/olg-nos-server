@@ -50,7 +50,7 @@ func runCLI(args []string) int {
 	}
 
 	for {
-		var serial, env, activeCompose string
+		var serial, env, cdsURL, activeCompose string
 		activeCompose = *composeFile
 		if bctx, err := pki2.LoadBootPKI2Context(*bootCtxPath); err == nil && bctx != nil {
 			serial = strings.TrimSpace(bctx.Serial)
@@ -60,6 +60,7 @@ func runCLI(args []string) int {
 			if strings.TrimSpace(bctx.HostConfigPath) != "" {
 				if cfg, cfgErr := pki2.LoadPKI2Config(bctx.HostConfigPath); cfgErr == nil && cfg != nil {
 					env = string(cfg.Environment)
+					cdsURL = strings.TrimSpace(cfg.CDSURL)
 				}
 			}
 		}
@@ -67,6 +68,7 @@ func runCLI(args []string) int {
 		opts := pki2.DiscoveryOptions{
 			Serial:                 serial,
 			HostEnvironment:        env,
+			CDSBaseURL:             cdsURL,
 			DiscoveryStatePath:     *statePath,
 			NATSServerURL:          *natsURL,
 			DiscoveryCredsPath:     *credsPath,

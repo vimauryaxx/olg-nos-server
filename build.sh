@@ -2718,8 +2718,9 @@ build_iso() {
   fi
 
   # Stage immutable PKI 2.0 runtime config and trusted manufacturing verification key
-  local pki2_est_url pki2_env pki2_pub
+  local pki2_est_url pki2_cds_url pki2_env pki2_pub
   pki2_est_url=$(jq -r '.pki2.est_url // empty' <<< "$MANIFEST_JSON")
+  pki2_cds_url=$(jq -r '.pki2.cds_url // empty' <<< "$MANIFEST_JSON")
   pki2_env=$(jq -r '.pki2.environment // "production"' <<< "$MANIFEST_JSON")
   pki2_pub=$(jq -r '.pki2.manufacturing_pubkey // empty' <<< "$MANIFEST_JSON")
 
@@ -2728,6 +2729,14 @@ build_iso() {
   fi
   if [ "$pki2_env" = "production" ] && [[ "$pki2_est_url" =~ (qa|dev|staging|localhost|127\.0\.0\.1) ]]; then
     err "Production build cannot reference QA/development EST endpoint: ${pki2_est_url}"
+  fi
+  if [ -n "$pki2_cds_url" ]; then
+    if [[ ! "$pki2_cds_url" =~ ^https://[^/]+(/.*)?$ ]] || [[ "$pki2_cds_url" =~ [?#] ]]; then
+      err "build.yaml pki2.cds_url must be https://<host[:port]>/<path> without query/fragment (got: '${pki2_cds_url}')"
+    fi
+    if [ "$pki2_env" = "production" ] && [[ "$pki2_cds_url" =~ (qa|dev|staging|localhost|127\.0\.0\.1) ]]; then
+      err "Production build cannot reference QA/development CDS endpoint: ${pki2_cds_url}"
+    fi
   fi
   if [ -z "$pki2_pub" ]; then
     err "build.yaml pki2.manufacturing_pubkey is required"
@@ -2741,8 +2750,13 @@ build_iso() {
   fi
 
   mkdir -p "${payload_dir}/config/pki2"
-  jq -n --arg est_url "$pki2_est_url" --arg env "$pki2_env" \
-    '{est_url: $est_url, environment: $env}' > "${payload_dir}/config/pki2/config.json"
+  if [ -n "$pki2_cds_url" ]; then
+    jq -n --arg est_url "$pki2_est_url" --arg cds_url "$pki2_cds_url" --arg env "$pki2_env" \
+      '{est_url: $est_url, cds_url: $cds_url, environment: $env}' > "${payload_dir}/config/pki2/config.json"
+  else
+    jq -n --arg est_url "$pki2_est_url" --arg env "$pki2_env" \
+      '{est_url: $est_url, environment: $env}' > "${payload_dir}/config/pki2/config.json"
+  fi
   cp -f "$pki2_pub" "${payload_dir}/config/pki2/manufacturing_root.pub"
   chmod 0444 "${payload_dir}/config/pki2/config.json" "${payload_dir}/config/pki2/manufacturing_root.pub"
   log "Staged immutable PKI 2.0 runtime config and manufacturing_root.pub"

@@ -121,11 +121,54 @@ func TestResolveDiscoveryCandidatesPriorityAndESTGating(t *testing.T) {
 }
 
 func TestOption138TLSPolicy(t *testing.T) {
+	now := time.Now().UTC()
+	trustedCA := newTestCA(t, "Trusted Controller CA", true, nil, now)
+	untrustedCA := newTestCA(t, "Untrusted CA", true, nil, now)
+	roots := x509.NewCertPool()
+	roots.AddCert(trustedCA.Cert)
+
+	// Valid cert issued by trusted CA without IP SAN.
+	validKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	validCert, _, _ := newTestLeaf(t, leafSpec{
+		CN:        "controller.example.com",
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.AddDate(1, 0, 0),
+		KeyUsage:  x509.KeyUsageDigitalSignature,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SigAlg:    x509.ECDSAWithSHA256,
+		SignerKey: validKey,
+		Parent:    trustedCA,
+	})
+	// Expired cert issued by trusted CA.
+	expKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	expCert, _, _ := newTestLeaf(t, leafSpec{
+		CN:        "controller.example.com",
+		NotBefore: now.Add(-48 * time.Hour),
+		NotAfter:  now.Add(-time.Hour),
+		KeyUsage:  x509.KeyUsageDigitalSignature,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SigAlg:    x509.ECDSAWithSHA256,
+		SignerKey: expKey,
+		Parent:    trustedCA,
+	})
+	// Untrusted cert issued by different CA.
+	untrustedKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	untrustedCert, _, _ := newTestLeaf(t, leafSpec{
+		CN:        "controller.example.com",
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.AddDate(1, 0, 0),
+		KeyUsage:  x509.KeyUsageDigitalSignature,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SigAlg:    x509.ECDSAWithSHA256,
+		SignerKey: untrustedKey,
+		Parent:    untrustedCA,
+	})
+
 	strictCfg, err := ValidateEndpointTLSConfig(DiscoveryCandidate{
 		Source:             "dhcp_option_138",
 		Endpoint:           "198.51.100.10:15002",
 		BypassIPValidation: false,
-	}, nil)
+	}, roots)
 	if err != nil {
 		t.Fatalf("ValidateEndpointTLSConfig strict failed: %v", err)
 	}
@@ -133,16 +176,59 @@ func TestOption138TLSPolicy(t *testing.T) {
 		t.Fatalf("expected strict IP verification, got InsecureSkipVerify=%v ServerName=%q", strictCfg.InsecureSkipVerify, strictCfg.ServerName)
 	}
 
-	bypassCfg, err := ValidateEndpointTLSConfig(DiscoveryCandidate{
+	bypassCfg, err := validateEndpointTLSConfigAt(DiscoveryCandidate{
 		Source:             "dhcp_option_138",
 		Endpoint:           "198.51.100.10:15002",
 		BypassIPValidation: true,
-	}, nil)
+	}, roots, func() time.Time { return now })
 	if err != nil {
-		t.Fatalf("ValidateEndpointTLSConfig bypass failed: %v", err)
+		t.Fatalf("validateEndpointTLSConfigAt bypass failed: %v", err)
 	}
-	if !bypassCfg.InsecureSkipVerify {
-		t.Fatal("expected InsecureSkipVerify=true only when BypassIPValidation is explicitly set")
+	if bypassCfg.VerifyConnection == nil {
+		t.Fatal("expected VerifyConnection callback to enforce chain and validity verification")
+	}
+	// Valid trusted cert without IP SAN is accepted.
+	if err := bypassCfg.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{validCert}}); err != nil {
+		t.Fatalf("expected valid trusted cert without IP SAN to be accepted, got %v", err)
+	}
+	// Untrusted cert must still be rejected.
+	if err := bypassCfg.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{untrustedCert}}); err == nil {
+		t.Fatal("expected untrusted cert to be rejected even with Option 138 bypass enabled")
+	}
+	// Expired cert must still be rejected.
+	if err := bypassCfg.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{expCert}}); err == nil {
+		t.Fatal("expected expired cert to be rejected even with Option 138 bypass enabled")
+	}
+}
+
+func TestNormalizeCandidateURLRejectsInsecureAndMalformedEndpoints(t *testing.T) {
+	for _, valid := range []struct {
+		in   string
+		want string
+	}{
+		{"controller.example.com:15002", "wss://controller.example.com:15002"},
+		{"wss://controller.example.com:15002", "wss://controller.example.com:15002"},
+		{"wss://198.51.100.10:15002", "wss://198.51.100.10:15002"},
+	} {
+		got, _, err := normalizeCandidateURL(valid.in)
+		if err != nil || got != valid.want {
+			t.Fatalf("normalizeCandidateURL(%q): got %q err=%v, want %q", valid.in, got, err, valid.want)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"ws://controller.example.com:15002",
+		"http://controller.example.com:15002",
+		"https://controller.example.com:15002",
+		"ftp://controller.example.com",
+		"wss://user:pass@controller.example.com:15002",
+		"wss://controller.example.com:99999",
+		"wss://controller.example.com:abc",
+		"wss://:15002",
+	} {
+		if got, _, err := normalizeCandidateURL(bad); err == nil {
+			t.Fatalf("expected error for invalid endpoint %q, got %q", bad, got)
+		}
 	}
 }
 
@@ -261,6 +347,14 @@ func TestCDSMTLSQuery(t *testing.T) {
 	if ep != "owgw.open-lan.org:15002" {
 		t.Fatalf("expected owgw.open-lan.org:15002, got %q", ep)
 	}
+
+	if _, err := queryCDSWithOperationalMTLS(context.Background(), DiscoveryOptions{
+		Serial:         f.serial,
+		DeviceCertsDir: f.deviceDir,
+		ExtraRootCAs:   pool,
+	}, f.serial); err == nil {
+		t.Fatal("expected error when CDSBaseURL is not configured")
+	}
 }
 
 func TestApplyDiscoveryCandidateAndParseWSLogs(t *testing.T) {
@@ -305,5 +399,207 @@ func TestApplyDiscoveryCandidateAndParseWSLogs(t *testing.T) {
 	}
 	if !parseUCentralWSConnectedFromLogs("Initializing WSClient for wss://controller.corp.com:15002\n[WS STATE] Changed to: connecting\n[WS STATE] Changed to: connected\n", "wss://controller.corp.com:15002") {
 		t.Fatal("expected connected=true when URL matches and latest state is connected")
+	}
+}
+
+func TestDiscoveryFSMFallbackAcrossCandidates(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	statePath := filepath.Join(tmp, "discovery.state.json")
+	flashPath := filepath.Join(tmp, "gateway.flash")
+	_ = os.WriteFile(flashPath, []byte("flash-gw.example.com:15002\n"), 0o644)
+
+	opts := DiscoveryOptions{
+		DiscoveryStatePath:     statePath,
+		FlashGatewayPath:       flashPath,
+		ImageDetailsPath:       filepath.Join(tmp, "missing.json"),
+		ValidateTimeout:        120 * time.Second,
+		OfflineTimeout:         4 * time.Hour,
+		Now:                    func() time.Time { return now },
+		DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no") },
+		VerifyOperationalCreds: func(time.Time) error { return errors.New("pending") },
+		ReadDHCPLease: func(context.Context) (*WANDHCPLease, error) {
+			return &WANDHCPLease{
+				EventType:   "BOUND",
+				LeaseIP:     "203.0.113.15",
+				Timestamp:   now.Add(-time.Minute).Unix(),
+				LeaseExpiry: now.Add(time.Hour).Unix(),
+				Option224:   "bad-opt224.example.com:15002",
+				Option138:   "timeout-opt138.example.com:15002",
+			}, nil
+		},
+		ApplyCandidate: func(_ context.Context, c DiscoveryCandidate) error {
+			if c.Source == "dhcp_option_224" {
+				return errors.New("apply failed")
+			}
+			return nil
+		},
+		CheckControllerOnline: func(_ context.Context, c DiscoveryCandidate) (bool, error) {
+			return c.Source == "flash_gateway", nil
+		},
+	}
+
+	// 1. Highest priority (dhcp_option_224) fails ApplyCandidate -> marked attempted, stays DISCOVER.
+	rec, err := StepDiscoveryFSM(context.Background(), opts, nil)
+	if err == nil || rec.State != DiscoveryStateDiscover {
+		t.Fatalf("expected DISCOVER after option 224 apply failure, got %+v err=%v", rec, err)
+	}
+
+	// 2. Next step skips option 224 and tries dhcp_option_138 -> enters VALIDATING.
+	rec, err = StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || rec.State != DiscoveryStateValidating || rec.Candidate == nil || rec.Candidate.Source != "dhcp_option_138" {
+		t.Fatalf("expected VALIDATING on dhcp_option_138, got %+v err=%v", rec, err)
+	}
+
+	// 3. dhcp_option_138 times out -> marked attempted, returns to DISCOVER.
+	now = now.Add(121 * time.Second)
+	rec, err = StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || rec.State != DiscoveryStateDiscover {
+		t.Fatalf("expected DISCOVER after option 138 timeout, got %+v err=%v", rec, err)
+	}
+
+	// 4. Next step skips both DHCP options and selects flash_gateway -> succeeds to ONLINE and clears blocklist.
+	rec, err = StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || rec.State != DiscoveryStateOnline || rec.Candidate == nil || rec.Candidate.Source != "flash_gateway" {
+		t.Fatalf("expected ONLINE on flash_gateway fallback, got %+v err=%v", rec, err)
+	}
+	if len(rec.AttemptedCandidates) != 0 {
+		t.Fatalf("expected AttemptedCandidates cleared on ONLINE, got %v", rec.AttemptedCandidates)
+	}
+}
+
+func TestParseUCentralWSConnectedAfterSustainedLogging(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("Initializing WSClient for wss://controller.corp.com:15002...\n")
+	b.WriteString("[WS STATE] Changed to: connecting\n")
+	b.WriteString("[WS STATE] Changed to: connected\n")
+	for i := 0; i < 250; i++ {
+		b.WriteString("telemetry: heartbeat forwarded\n")
+	}
+	if !parseUCentralWSConnectedFromLogs(b.String(), "wss://controller.corp.com:15002") {
+		t.Fatal("expected connected=true even after 250+ subsequent log lines")
+	}
+}
+
+func TestDiscoveryFSMDHCPChangeDuringValidating(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	statePath := filepath.Join(tmp, "discovery.state.json")
+	activeOpt224 := "controller-a.example.com:15002"
+
+	opts := DiscoveryOptions{
+		DiscoveryStatePath:     statePath,
+		FlashGatewayPath:       filepath.Join(tmp, "missing.flash"),
+		ImageDetailsPath:       filepath.Join(tmp, "missing.json"),
+		ValidateTimeout:        120 * time.Second,
+		OfflineTimeout:         4 * time.Hour,
+		Now:                    func() time.Time { return now },
+		DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no") },
+		VerifyOperationalCreds: func(time.Time) error { return errors.New("pending") },
+		ReadDHCPLease: func(context.Context) (*WANDHCPLease, error) {
+			return &WANDHCPLease{
+				EventType:   "BOUND",
+				LeaseIP:     "203.0.113.15",
+				Timestamp:   now.Add(-time.Minute).Unix(),
+				LeaseExpiry: now.Add(time.Hour).Unix(),
+				Option224:   activeOpt224,
+			}, nil
+		},
+		CheckControllerOnline: func(_ context.Context, c DiscoveryCandidate) (bool, error) {
+			return c.Endpoint == "wss://controller-b.example.com:15002", nil
+		},
+	}
+
+	// Step 1: Enter VALIDATING on controller A.
+	rec, err := StepDiscoveryFSM(context.Background(), opts, nil)
+	if err != nil || rec.State != DiscoveryStateValidating || rec.Candidate.Endpoint != "wss://controller-a.example.com:15002" {
+		t.Fatalf("expected VALIDATING on controller A, got %+v err=%v", rec, err)
+	}
+
+	// Step 2: DHCP renewal changes Option 224 to controller B during VALIDATING.
+	activeOpt224 = "controller-b.example.com:15002"
+	rec, err = StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || rec.State != DiscoveryStateOnline || rec.Candidate.Endpoint != "wss://controller-b.example.com:15002" {
+		t.Fatalf("expected immediate switch to controller B and ONLINE, got %+v err=%v", rec, err)
+	}
+}
+
+func TestApplyDiscoveryCandidateRetriesFailedRestartAndPropagatesInspectError(t *testing.T) {
+	binDir := t.TempDir()
+	composeFile := filepath.Join(t.TempDir(), "docker-compose.yml")
+	_ = os.WriteFile(composeFile, []byte("services:\n  ucentral-client:\n    image: ucentral-client:latest\n"), 0o644)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	_ = os.WriteFile(cfgPath, []byte(`{"cloud":{"url":"wss://old.example.com:15002","tls":{"server_name":"old.example.com"}}}`), 0o600)
+
+	stateFile := filepath.Join(t.TempDir(), "docker-mode")
+	restartCountFile := filepath.Join(t.TempDir(), "restarts")
+	_ = os.WriteFile(restartCountFile, []byte("0"), 0o644)
+
+	dockerScript := `#!/bin/sh
+mode=$(cat "` + stateFile + `")
+if [ "$1" = "compose" ] && [ "$3" = "` + composeFile + `" ] && [ "$4" = "ps" ]; then
+  if [ "$mode" = "inspect-fail" ]; then
+    echo "docker down" >&2
+    exit 1
+  fi
+  echo "cid-1"
+  exit 0
+fi
+if [ "$1" = "compose" ] && [ "$4" = "restart" ]; then
+  n=$(cat "` + restartCountFile + `")
+  echo $((n + 1)) > "` + restartCountFile + `"
+  if [ "$mode" = "restart-fail" ]; then
+    echo "restart boom" >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  case "$2" in
+    --format)
+      case "$3" in
+        *StartedAt*) echo "2026-12-23T06:00:00Z" ;;
+        *) printf "ucentral-client:latest\nsha256:expected\n" ;;
+      esac
+      ;;
+  esac
+  exit 0
+fi
+if [ "$1" = "logs" ]; then
+  if [ "$mode" = "restart-done" ]; then
+    echo "Initializing WSClient for wss://new.example.com:15002..."
+  else
+    echo "Initializing WSClient for wss://old.example.com:15002..."
+  fi
+  exit 0
+fi
+exit 1
+`
+	_ = os.WriteFile(filepath.Join(binDir, "docker"), []byte(dockerScript), 0o755)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	cand := DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "new.example.com:15002"}
+
+	// 1. Inspect error must be propagated.
+	_ = os.WriteFile(stateFile, []byte("inspect-fail"), 0o644)
+	if err := DefaultApplyDiscoveryCandidate(context.Background(), cfgPath, composeFile, cand); err == nil {
+		t.Fatal("expected docker inspect error to be propagated")
+	}
+
+	// 2. Restart failure after config write returns error.
+	_ = os.WriteFile(stateFile, []byte("restart-fail"), 0o644)
+	if err := DefaultApplyDiscoveryCandidate(context.Background(), cfgPath, composeFile, cand); err == nil {
+		t.Fatal("expected restart error on first attempt")
+	}
+
+	// 3. Even though config.json already contains new.example.com, the running container still
+	// logs old.example.com -> next call MUST retry restart!
+	_ = os.WriteFile(stateFile, []byte("restart-ok-old-log"), 0o644)
+	if err := DefaultApplyDiscoveryCandidate(context.Background(), cfgPath, composeFile, cand); err != nil {
+		t.Fatalf("expected restart retry to succeed, got %v", err)
+	}
+	rawCount, _ := os.ReadFile(restartCountFile)
+	if strings.TrimSpace(string(rawCount)) != "2" {
+		t.Fatalf("expected 2 restart attempts (initial failure + retry), got %q", strings.TrimSpace(string(rawCount)))
 	}
 }

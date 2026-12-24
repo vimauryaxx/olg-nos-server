@@ -1077,7 +1077,21 @@ if ! "$KV_INIT_BIN" \
     --ca "$CERTS_DIR/ca.crt" \
     --bucket "discovery_state" \
     --ensure-bucket; then
-  log_warn "Failed to provision cloud discovery KV bucket 'discovery_state'; continuing local VyOS startup with discovery degraded."
+  log_warn "Failed to provision cloud discovery KV bucket 'discovery_state'; continuing local VyOS startup and retrying in background."
+  (
+    delay=5
+    while ! "$KV_INIT_BIN" \
+        --server "tls://127.0.0.1:4222" \
+        --creds "$JWT_DIR/orchestrator.creds" \
+        --ca "$CERTS_DIR/ca.crt" \
+        --bucket "discovery_state" \
+        --ensure-bucket >/dev/null 2>&1; do
+      sleep "$delay"
+      delay=$((delay * 2))
+      [ "$delay" -gt 60 ] && delay=60
+    done
+    log_info "Provisioned cloud discovery KV bucket 'discovery_state' after background retry [OK]."
+  ) </dev/null >/dev/null 2>&1 &
 fi
 log_info "VyOS declarative state seeded into NATS KV [OK]."
 

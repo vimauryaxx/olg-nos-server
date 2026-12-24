@@ -80,6 +80,7 @@ type DiscoveryStateRecord struct {
 	LastLeaseOption138  string              `json:"last_lease_option_138,omitempty"`
 	LastLeaseOption224  string              `json:"last_lease_option_224,omitempty"`
 	LastLeaseExpiry     int64               `json:"last_lease_expiry,omitempty"`
+	PendingClear        bool                `json:"pending_clear,omitempty"`
 	AttemptedCandidates []string            `json:"attempted_candidates,omitempty"`
 	UpdatedAt           string              `json:"updated_at"`
 }
@@ -369,6 +370,7 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 		next.AttemptedCandidates = nil
 		if next.Candidate != nil && (next.Candidate.Source == "dhcp_option_138" || next.Candidate.Source == "dhcp_option_224") {
 			purgedDHCP = true
+			next.PendingClear = true
 			next.State = DiscoveryStateDiscover
 			next.Candidate = nil
 			next.OfflineSince = ""
@@ -435,14 +437,16 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 		if len(candidates) == 0 {
 			next.State = DiscoveryStateDiscover
 			next.AttemptedCandidates = nil
-			if purgedDHCP && opts.ClearCandidate != nil {
+			if (purgedDHCP || next.PendingClear) && opts.ClearCandidate != nil {
 				if clearErr := opts.ClearCandidate(ctx); clearErr != nil {
+					next.PendingClear = true
 					next.LastError = fmt.Sprintf("clear withdrawn DHCP controller: %v", clearErr)
 					if saveErr := saveDiscoveryState(opts.DiscoveryStatePath, next); saveErr != nil {
 						return &next, errors.Join(clearErr, fmt.Errorf("save discovery state: %w", saveErr))
 					}
 					return &next, clearErr
 				}
+				next.PendingClear = false
 			}
 			if estPending {
 				next.LastError = "EST_BOOTSTRAP_PENDING: operational credentials unavailable; CDS blocked"
@@ -474,6 +478,7 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 			}
 		}
 		next.Candidate = &cand
+		next.PendingClear = false
 		next.State = DiscoveryStateValidating
 		next.ValidatingSince = now.Format(time.RFC3339)
 		next.OfflineSince = ""
@@ -802,6 +807,15 @@ func applyDiscoveryCandidateSerialized(ctx context.Context, configPath, composeF
 					if out, rErr := exec.CommandContext(rCtx, "docker", "compose", "-f", composeFile, "restart", "ucentral-client").CombinedOutput(); rErr != nil {
 						return fmt.Errorf("restart ucentral-client after discovery update: %w (%s)", rErr, strings.TrimSpace(string(out)))
 					}
+				}
+			} else {
+				// Lifecycle authorization (CREDENTIALS_READY, no reset/reboot marker) was already verified
+				// under the shared lifecycle lock. Start ucentral-client if it was stopped by an earlier
+				// DHCP withdrawal with no fallback.
+				sCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				if out, sErr := exec.CommandContext(sCtx, "docker", "compose", "-f", composeFile, "up", "-d", "ucentral-client").CombinedOutput(); sErr != nil {
+					return fmt.Errorf("start ucentral-client after discovery update: %w (%s)", sErr, strings.TrimSpace(string(out)))
 				}
 			}
 		}

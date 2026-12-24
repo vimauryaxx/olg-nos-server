@@ -887,6 +887,93 @@ func TestDiscoveryFSMSurfacesSaveStateErrors(t *testing.T) {
 	}
 }
 
+func TestDiscoveryFSMPendingClearRetryAndStartStoppedClient(t *testing.T) {
+	now := time.Now().UTC()
+	statePath := filepath.Join(t.TempDir(), "discovery.state.json")
+
+	clearCalls := 0
+	failClear := true
+	opts := DiscoveryOptions{
+		DiscoveryStatePath:     statePath,
+		FlashGatewayPath:       filepath.Join(t.TempDir(), "no-flash"),
+		ImageDetailsPath:       filepath.Join(t.TempDir(), "no-img"),
+		LocalFQDN:              "",
+		DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+		VerifyOperationalCreds: func(time.Time) error { return errors.New("pending") },
+		Now:                    func() time.Time { return now },
+		ReadDHCPLease: func(context.Context) (*WANDHCPLease, error) {
+			return &WANDHCPLease{EventType: "RELEASE", LeaseExpiry: 0, Timestamp: now.Unix()}, nil
+		},
+		ClearCandidate: func(context.Context) error {
+			clearCalls++
+			if failClear {
+				return errors.New("docker stop timeout")
+			}
+			return nil
+		},
+	}
+
+	// 1. Initial RELEASE where ClearCandidate fails -> PendingClear stays true.
+	rec := &DiscoveryStateRecord{
+		State:              DiscoveryStateOnline,
+		Candidate:          &DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "wss://old.example.com:15002"},
+		LastLeaseOption224: "old.example.com:15002",
+		LastLeaseExpiry:    now.Add(time.Hour).Unix(),
+	}
+	rec, err := StepDiscoveryFSM(context.Background(), opts, rec)
+	if err == nil || !rec.PendingClear || clearCalls != 1 {
+		t.Fatalf("expected PendingClear=true after failed ClearCandidate, got rec=%+v calls=%d err=%v", rec, clearCalls, err)
+	}
+
+	// 2. Next poll retries ClearCandidate even though Candidate is already nil; clears PendingClear on success.
+	failClear = false
+	rec, err = StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || rec.PendingClear || clearCalls != 2 {
+		t.Fatalf("expected PendingClear retried and cleared on success, got rec=%+v calls=%d err=%v", rec, clearCalls, err)
+	}
+
+	// 3. When ucentral-client is stopped and lifecycle authorizes onboarding, apply starts it (`up -d`).
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	cfgPath := filepath.Join(dir, "config.json")
+	composeFile := filepath.Join(dir, "docker-compose.yml")
+	lockPath := filepath.Join(dir, "pki2-lifecycle.lock")
+	cloudStatePath := filepath.Join(dir, "cloud-state.json")
+	rebootMarkerPath := filepath.Join(dir, "reboot-required")
+	upLog := filepath.Join(dir, "up.log")
+
+	_ = os.WriteFile(cfgPath, []byte(`{"cloud":{"tls":{"ca_file":"/etc/olg/device-certs/ca.pem"}}}`), 0o600)
+	_ = os.WriteFile(composeFile, []byte("services: {}\n"), 0o644)
+	readyJSON, _ := json.Marshal(CloudStateRecord{
+		State:            CloudStateUCentralStarted,
+		CredentialsState: CloudStateCredentialsReady,
+	})
+	_ = os.WriteFile(cloudStatePath, readyJSON, 0o600)
+
+	dockerScript := `#!/bin/sh
+if [ "$1" = "compose" ] && [ "$4" = "ps" ]; then
+  exit 0
+fi
+if [ "$1" = "compose" ] && [ "$4" = "up" ]; then
+  echo "$*" >> "` + upLog + `"
+  exit 0
+fi
+exit 0
+`
+	_ = os.WriteFile(filepath.Join(binDir, "docker"), []byte(dockerScript), 0o755)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	cand := DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "new.example.com:15002"}
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, cloudStatePath, rebootMarkerPath, cand); err != nil {
+		t.Fatalf("expected apply to start stopped client, got %v", err)
+	}
+	rawUp, _ := os.ReadFile(upLog)
+	if !strings.Contains(string(rawUp), "up -d ucentral-client") {
+		t.Fatalf("expected docker compose up -d ucentral-client invoked, got %q", string(rawUp))
+	}
+}
+
 func TestReadUCentralWSStatusIncrementalCursor(t *testing.T) {
 	resetUCentralLogCursor()
 	defer resetUCentralLogCursor()

@@ -568,9 +568,13 @@ if [ ! -f "$DISC_STATE_DIR/wan_dhcp_lease.json" ] || ! grep -q "bridged.example.
   exit 1
 fi
 
-# 15. Phase 5 Finding 6: discovery_state bucket failure must not exit startup_node.sh
-if grep -A 8 'bucket "discovery_state"' "$REPO_ROOT/scripts/startup_node.sh" | grep -q 'exit 1'; then
+# 15. Phase 5 Finding 6: discovery_state bucket failure must not exit startup_node.sh and must retry in background
+if grep -A 22 'bucket "discovery_state"' "$REPO_ROOT/scripts/startup_node.sh" | grep -q 'exit 1'; then
   echo "FAIL: startup_node.sh must not abort local startup if discovery_state bucket provisioning fails" >&2
+  exit 1
+fi
+if ! grep -A 22 'bucket "discovery_state"' "$REPO_ROOT/scripts/startup_node.sh" | grep -q 'delay=$((delay \* 2))'; then
+  echo "FAIL: startup_node.sh must retry discovery_state bucket provisioning with bounded backoff" >&2
   exit 1
 fi
 

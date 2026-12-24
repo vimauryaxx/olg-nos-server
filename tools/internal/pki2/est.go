@@ -51,6 +51,9 @@ type ESTClientOptions struct {
 	RouteChecker    func(expectedGateway string) error
 	DNSResolver     func(ctx context.Context, host string) ([]string, error)
 	ExtraRootCAs    *x509.CertPool
+	// BeforeActivate, when set, is invoked after staging and fsyncing the new generation directory
+	// and strictly BEFORE switching the `current` symlink. Returning an error aborts activation.
+	BeforeActivate  func(serial, newGen string) error
 }
 
 // ESTEnrollmentResult summarizes completed EST enrollment or re-enrollment.
@@ -394,7 +397,14 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 	}
 
 	// 5. Persist operational credentials atomically in /etc/olg/device-certs/ (never touching /etc/olg/factory).
-	opPEMPath, opCAPath, keyPEMPath, err := installOperationalCredentials(opts.DeviceCertsDir, leaf, intermediates, opKeyPEM)
+	// If BeforeActivate is set, it runs after staging generations/<newGen> and before switching `current`.
+	var beforeActivate func(newGen string) error
+	if opts.BeforeActivate != nil {
+		beforeActivate = func(newGen string) error {
+			return opts.BeforeActivate(serial, newGen)
+		}
+	}
+	opPEMPath, opCAPath, keyPEMPath, err := installOperationalCredentialsWithHook(opts.DeviceCertsDir, leaf, intermediates, opKeyPEM, beforeActivate)
 	if err != nil {
 		return nil, err
 	}
@@ -760,6 +770,16 @@ func installOperationalCredentials(
 	intermediates []*x509.Certificate,
 	keyPEM []byte,
 ) (string, string, string, error) {
+	return installOperationalCredentialsWithHook(dir, leaf, intermediates, keyPEM, nil)
+}
+
+func installOperationalCredentialsWithHook(
+	dir string,
+	leaf *x509.Certificate,
+	intermediates []*x509.Certificate,
+	keyPEM []byte,
+	beforeActivate func(newGen string) error,
+) (string, string, string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", "", fmt.Errorf("est: mkdir %q: %w", dir, err)
 	}
@@ -812,6 +832,13 @@ func installOperationalCredentials(
 	cleanupStage = false
 	if err := syncDir(generationsDir); err != nil {
 		return "", "", "", err
+	}
+
+	// Persist transaction journal (PREPARED) strictly BEFORE switching the active `current` symlink.
+	if beforeActivate != nil {
+		if err := beforeActivate(genName); err != nil {
+			return "", "", "", fmt.Errorf("est: pre-activation hook failed for generation %q: %w", genName, err)
+		}
 	}
 
 	// Atomically switch the `current` symlink so operational.pem, operational.ca, and key.pem

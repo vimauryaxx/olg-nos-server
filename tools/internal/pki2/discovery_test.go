@@ -123,81 +123,19 @@ func TestResolveDiscoveryCandidatesPriorityAndESTGating(t *testing.T) {
 func TestOption138TLSPolicy(t *testing.T) {
 	now := time.Now().UTC()
 	trustedCA := newTestCA(t, "Trusted Controller CA", true, nil, now)
-	untrustedCA := newTestCA(t, "Untrusted CA", true, nil, now)
 	roots := x509.NewCertPool()
 	roots.AddCert(trustedCA.Cert)
 
-	// Valid cert issued by trusted CA without IP SAN.
-	validKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	validCert, _, _ := newTestLeaf(t, leafSpec{
-		CN:        "controller.example.com",
-		NotBefore: now.Add(-time.Hour),
-		NotAfter:  now.AddDate(1, 0, 0),
-		KeyUsage:  x509.KeyUsageDigitalSignature,
-		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		SigAlg:    x509.ECDSAWithSHA256,
-		SignerKey: validKey,
-		Parent:    trustedCA,
-	})
-	// Expired cert issued by trusted CA.
-	expKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	expCert, _, _ := newTestLeaf(t, leafSpec{
-		CN:        "controller.example.com",
-		NotBefore: now.Add(-48 * time.Hour),
-		NotAfter:  now.Add(-time.Hour),
-		KeyUsage:  x509.KeyUsageDigitalSignature,
-		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		SigAlg:    x509.ECDSAWithSHA256,
-		SignerKey: expKey,
-		Parent:    trustedCA,
-	})
-	// Untrusted cert issued by different CA.
-	untrustedKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	untrustedCert, _, _ := newTestLeaf(t, leafSpec{
-		CN:        "controller.example.com",
-		NotBefore: now.Add(-time.Hour),
-		NotAfter:  now.AddDate(1, 0, 0),
-		KeyUsage:  x509.KeyUsageDigitalSignature,
-		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		SigAlg:    x509.ECDSAWithSHA256,
-		SignerKey: untrustedKey,
-		Parent:    untrustedCA,
-	})
-
 	strictCfg, err := ValidateEndpointTLSConfig(DiscoveryCandidate{
-		Source:             "dhcp_option_138",
-		Endpoint:           "198.51.100.10:15002",
-		BypassIPValidation: false,
+		Source:   "dhcp_option_138",
+		Endpoint: "198.51.100.10:15002",
 	}, roots)
 	if err != nil {
 		t.Fatalf("ValidateEndpointTLSConfig strict failed: %v", err)
 	}
-	if strictCfg.InsecureSkipVerify || strictCfg.ServerName != "198.51.100.10" {
-		t.Fatalf("expected strict IP verification, got InsecureSkipVerify=%v ServerName=%q", strictCfg.InsecureSkipVerify, strictCfg.ServerName)
-	}
-
-	bypassCfg, err := validateEndpointTLSConfigAt(DiscoveryCandidate{
-		Source:             "dhcp_option_138",
-		Endpoint:           "198.51.100.10:15002",
-		BypassIPValidation: true,
-	}, roots, func() time.Time { return now })
-	if err != nil {
-		t.Fatalf("validateEndpointTLSConfigAt bypass failed: %v", err)
-	}
-	if bypassCfg.VerifyConnection == nil {
-		t.Fatal("expected VerifyConnection callback to enforce chain and validity verification")
-	}
-	// Valid trusted cert without IP SAN is accepted.
-	if err := bypassCfg.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{validCert}}); err != nil {
-		t.Fatalf("expected valid trusted cert without IP SAN to be accepted, got %v", err)
-	}
-	// Untrusted cert must still be rejected.
-	if err := bypassCfg.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{untrustedCert}}); err == nil {
-		t.Fatal("expected untrusted cert to be rejected even with Option 138 bypass enabled")
-	}
-	// Expired cert must still be rejected.
-	if err := bypassCfg.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{expCert}}); err == nil {
-		t.Fatal("expected expired cert to be rejected even with Option 138 bypass enabled")
+	if strictCfg.InsecureSkipVerify || strictCfg.VerifyConnection != nil || strictCfg.ServerName != "198.51.100.10" || strictCfg.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("expected strict TLS 1.2+ IP/hostname verification, got InsecureSkipVerify=%v VerifyConnection=%v ServerName=%q MinVersion=%x",
+			strictCfg.InsecureSkipVerify, strictCfg.VerifyConnection != nil, strictCfg.ServerName, strictCfg.MinVersion)
 	}
 }
 
@@ -206,6 +144,7 @@ func TestNormalizeCandidateURLRejectsInsecureAndMalformedEndpoints(t *testing.T)
 		in   string
 		want string
 	}{
+		{"controller.example.com", "wss://controller.example.com:15002"},
 		{"controller.example.com:15002", "wss://controller.example.com:15002"},
 		{"wss://controller.example.com:15002", "wss://controller.example.com:15002"},
 		{"wss://198.51.100.10:15002", "wss://198.51.100.10:15002"},
@@ -322,11 +261,12 @@ func TestCDSMTLSQuery(t *testing.T) {
 			http.Error(w, "missing client cert", http.StatusUnauthorized)
 			return
 		}
-		if !strings.HasSuffix(r.URL.Path, "/"+f.serial) {
+		wantSerial := formatSerialForCDS(f.serial)
+		if !strings.HasSuffix(r.URL.Path, "/"+wantSerial) {
 			http.NotFound(w, r)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"controller": "owgw.open-lan.org:15002"})
+		_ = json.NewEncoder(w).Encode(map[string]string{"controller_endpoint": "owgw.open-lan.org"})
 	}))
 	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
 	srv.StartTLS()
@@ -344,8 +284,11 @@ func TestCDSMTLSQuery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("queryCDSWithOperationalMTLS failed: %v", err)
 	}
-	if ep != "owgw.open-lan.org:15002" {
-		t.Fatalf("expected owgw.open-lan.org:15002, got %q", ep)
+	if ep != "owgw.open-lan.org" {
+		t.Fatalf("expected owgw.open-lan.org, got %q", ep)
+	}
+	if got := formatSerialForCDS("089798eeb450"); got != "08:97:98:ee:b4:50" {
+		t.Fatalf("expected colon-formatted serial 08:97:98:ee:b4:50, got %q", got)
 	}
 
 	if _, err := queryCDSWithOperationalMTLS(context.Background(), DiscoveryOptions{
@@ -354,6 +297,37 @@ func TestCDSMTLSQuery(t *testing.T) {
 		ExtraRootCAs:   pool,
 	}, f.serial); err == nil {
 		t.Fatal("expected error when CDSBaseURL is not configured")
+	}
+
+	// Cross-origin redirect must NOT be followed (operational mTLS cert must not be sent elsewhere).
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]string{"controller_endpoint": "evil.example.com"})
+	}))
+	targetSrv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	targetSrv.StartTLS()
+	defer targetSrv.Close()
+	pool.AddCert(targetSrv.Certificate())
+
+	redirectSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusFound)
+	}))
+	redirectSrv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	redirectSrv.StartTLS()
+	defer redirectSrv.Close()
+	pool.AddCert(redirectSrv.Certificate())
+
+	if _, err := queryCDSWithOperationalMTLS(context.Background(), DiscoveryOptions{
+		Serial:         f.serial,
+		DeviceCertsDir: f.deviceDir,
+		CDSBaseURL:     redirectSrv.URL + "/v1/devices",
+		ExtraRootCAs:   pool,
+	}, f.serial); err == nil {
+		t.Fatal("expected cross-origin CDS redirect to be rejected")
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("expected 0 requests to redirect target, got %d", targetHits.Load())
 	}
 }
 
@@ -371,11 +345,12 @@ func TestApplyDiscoveryCandidateAndParseWSLogs(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	if err := DefaultApplyDiscoveryCandidate(context.Background(), cfgPath, "", DiscoveryCandidate{
+	lockPath := filepath.Join(t.TempDir(), "pki2-lifecycle.lock")
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, "", DiscoveryCandidate{
 		Source:   "dhcp_option_224",
 		Endpoint: "controller.corp.com:15002",
 	}); err != nil {
-		t.Fatalf("DefaultApplyDiscoveryCandidate: %v", err)
+		t.Fatalf("applyDiscoveryCandidateSerialized: %v", err)
 	}
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -579,27 +554,140 @@ exit 1
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
 	cand := DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "new.example.com:15002"}
+	lockPath := filepath.Join(t.TempDir(), "pki2-lifecycle.lock")
 
 	// 1. Inspect error must be propagated.
 	_ = os.WriteFile(stateFile, []byte("inspect-fail"), 0o644)
-	if err := DefaultApplyDiscoveryCandidate(context.Background(), cfgPath, composeFile, cand); err == nil {
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", cand); err == nil {
 		t.Fatal("expected docker inspect error to be propagated")
 	}
 
 	// 2. Restart failure after config write returns error.
 	_ = os.WriteFile(stateFile, []byte("restart-fail"), 0o644)
-	if err := DefaultApplyDiscoveryCandidate(context.Background(), cfgPath, composeFile, cand); err == nil {
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", cand); err == nil {
 		t.Fatal("expected restart error on first attempt")
 	}
 
 	// 3. Even though config.json already contains new.example.com, the running container still
 	// logs old.example.com -> next call MUST retry restart!
 	_ = os.WriteFile(stateFile, []byte("restart-ok-old-log"), 0o644)
-	if err := DefaultApplyDiscoveryCandidate(context.Background(), cfgPath, composeFile, cand); err != nil {
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", cand); err != nil {
 		t.Fatalf("expected restart retry to succeed, got %v", err)
 	}
 	rawCount, _ := os.ReadFile(restartCountFile)
 	if strings.TrimSpace(string(rawCount)) != "2" {
 		t.Fatalf("expected 2 restart attempts (initial failure + retry), got %q", strings.TrimSpace(string(rawCount)))
+	}
+}
+
+func TestApplyDiscoveryCandidateBlockedByLifecycleAndSerialized(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	lockPath := filepath.Join(t.TempDir(), "pki2-lifecycle.lock")
+	cloudStatePath := filepath.Join(dir, "cloud-state.json")
+	originalCfg := `{"cloud":{"url":"wss://old.example.com:15002","tls":{"server_name":"old.example.com"}}}`
+	_ = os.WriteFile(cfgPath, []byte(originalCfg), 0o600)
+
+	cand := DiscoveryCandidate{Source: "cds", Endpoint: "new.example.com:15002"}
+
+	// 1. Lifecycle ENROLLMENT_BLOCKED prevents config update and container restart.
+	blockedJSON, _ := json.Marshal(CloudStateRecord{
+		State:            CloudStateEnrollmentBlocked,
+		CredentialsState: CloudStateEnrollmentPending,
+	})
+	_ = os.WriteFile(cloudStatePath, blockedJSON, 0o600)
+	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, cand); err == nil {
+		t.Fatal("expected error when lifecycle state is ENROLLMENT_BLOCKED")
+	}
+	afterBlocked, _ := os.ReadFile(cfgPath)
+	if string(afterBlocked) != originalCfg {
+		t.Fatalf("config.json must not be modified when lifecycle blocks onboarding, got %s", string(afterBlocked))
+	}
+
+	// 2. Holding the lifecycle lock blocks applyDiscoveryCandidateSerialized until released.
+	unlock, err := acquireFileLock(lockPath)
+	if err != nil {
+		t.Fatalf("acquireFileLock: %v", err)
+	}
+	readyJSON, _ := json.Marshal(CloudStateRecord{
+		State:            CloudStateUCentralStarted,
+		CredentialsState: CloudStateCredentialsReady,
+	})
+	_ = os.WriteFile(cloudStatePath, readyJSON, 0o600)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, cand)
+	}()
+
+	select {
+	case err := <-done:
+		unlock()
+		t.Fatalf("expected applyDiscoveryCandidateSerialized to wait for lifecycle lock, returned early: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("expected applyDiscoveryCandidateSerialized to succeed after lock release: %v", err)
+	}
+	afterOK, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(afterOK), "wss://new.example.com:15002") {
+		t.Fatalf("expected config.json to be updated after lock release, got %s", string(afterOK))
+	}
+}
+
+func TestReadUCentralWSStatusIncrementalCursor(t *testing.T) {
+	resetUCentralLogCursor()
+	defer resetUCentralLogCursor()
+
+	binDir := t.TempDir()
+	modeFile := filepath.Join(t.TempDir(), "mode")
+	dockerScript := `#!/bin/sh
+mode=$(cat "` + modeFile + `" 2>/dev/null || echo "initial")
+if [ "$1" = "inspect" ]; then
+  if [ "$mode" = "restarted" ]; then
+    echo "2026-12-24T08:00:00Z"
+  else
+    echo "2026-12-24T07:00:00Z"
+  fi
+  exit 0
+fi
+if [ "$1" = "logs" ]; then
+  if [ "$mode" = "initial" ]; then
+    echo "Initializing WSClient for wss://openwifi3.routerarchitects.com:15002..."
+    echo "[WS STATE] Changed to: connected"
+  elif [ "$mode" = "rotated" ]; then
+    echo "heartbeat ok"
+  elif [ "$mode" = "restarted" ]; then
+    echo "Initializing WSClient for wss://other.example.com:15002..."
+    echo "[WS STATE] Changed to: connecting"
+  fi
+  exit 0
+fi
+exit 1
+`
+	_ = os.WriteFile(filepath.Join(binDir, "docker"), []byte(dockerScript), 0o755)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	// 1. Initial read captures initURL + connected.
+	_ = os.WriteFile(modeFile, []byte("initial"), 0o644)
+	u, st, err := readUCentralWSStatusFromDocker(context.Background(), "cid-1")
+	if err != nil || u != "wss://openwifi3.routerarchitects.com:15002" || st != "connected" {
+		t.Fatalf("initial read failed: url=%q state=%q err=%v", u, st, err)
+	}
+
+	// 2. Subsequent incremental read with no WS state lines (simulating log rotation) retains cached state.
+	_ = os.WriteFile(modeFile, []byte("rotated"), 0o644)
+	u, st, err = readUCentralWSStatusFromDocker(context.Background(), "cid-1")
+	if err != nil || u != "wss://openwifi3.routerarchitects.com:15002" || st != "connected" {
+		t.Fatalf("incremental read dropped cached state: url=%q state=%q err=%v", u, st, err)
+	}
+
+	// 3. Container restart (new StartedAt) resets cache and reads new state.
+	_ = os.WriteFile(modeFile, []byte("restarted"), 0o644)
+	u, st, err = readUCentralWSStatusFromDocker(context.Background(), "cid-1")
+	if err != nil || u != "wss://other.example.com:15002" || st != "connecting" {
+		t.Fatalf("restart did not reset cached state: url=%q state=%q err=%v", u, st, err)
 	}
 }

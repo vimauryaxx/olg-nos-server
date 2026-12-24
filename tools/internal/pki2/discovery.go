@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -42,6 +43,7 @@ const (
 	DefaultFlashGatewayPath    = "/etc/olg/gateway.flash"
 	DefaultImageDetailsPath    = "/etc/olg/image_details.json"
 	DefaultLocalControllerFQDN = "openwifi.wlan.local:15002"
+	DefaultUCentralPort        = "15002"
 	DefaultClientConfigPath    = "/etc/olg/client/config.json"
 	DefaultDiscoveryBucket     = "discovery_state"
 	DefaultDiscoveryLeaseKey   = "wan_dhcp"
@@ -59,11 +61,10 @@ type WANDHCPLease struct {
 	Timestamp   int64  `json:"timestamp"`
 }
 
-// DiscoveryCandidate describes a resolved controller candidate and its TLS verification policy.
+// DiscoveryCandidate describes a resolved controller candidate.
 type DiscoveryCandidate struct {
-	Source             string `json:"source"`
-	Endpoint           string `json:"endpoint"`
-	BypassIPValidation bool   `json:"bypass_ip_validation,omitempty"`
+	Source   string `json:"source"`
+	Endpoint string `json:"endpoint"`
 }
 
 // DiscoveryStateRecord persists the Phase 5 FSM state to discovery.state.json.
@@ -97,7 +98,6 @@ type DiscoveryOptions struct {
 	OperationalCAPath      string
 	ClientConfigPath       string
 	ComposeFile            string
-	AllowOption138IPBypass bool
 	ValidateTimeout        time.Duration
 	OfflineTimeout         time.Duration
 	ExtraRootCAs           *x509.CertPool
@@ -253,60 +253,17 @@ func FetchNATSBufferedDHCPLease(ctx context.Context, serverURL, credsPath, caPat
 	return &lease, nil
 }
 
-// ValidateEndpointTLSConfig enforces REQ-OLG-DISC-05.3 Option 138 TLS verification policy.
+// ValidateEndpointTLSConfig enforces strict TLS 1.2+ certificate and hostname/IP SAN verification.
 func ValidateEndpointTLSConfig(candidate DiscoveryCandidate, serverCAs *x509.CertPool) (*tls.Config, error) {
-	return validateEndpointTLSConfigAt(candidate, serverCAs, time.Now)
-}
-
-func validateEndpointTLSConfigAt(candidate DiscoveryCandidate, serverCAs *x509.CertPool, nowFn func() time.Time) (*tls.Config, error) {
 	_, host, err := normalizeCandidateURL(candidate.Endpoint)
 	if err != nil {
 		return nil, err
 	}
-	cfg := &tls.Config{
+	return &tls.Config{
 		RootCAs:    serverCAs,
+		ServerName: host,
 		MinVersion: tls.VersionTLS12,
-	}
-	if candidate.Source == "dhcp_option_138" && candidate.BypassIPValidation {
-		// Explicit compatibility exception for legacy Option 138 IP gateways lacking IP SANs:
-		// bypass ONLY the IP/hostname SAN identity check while still strictly enforcing
-		// certificate chain, trust-anchor, validity window, and ServerAuth EKU verification.
-		cfg.InsecureSkipVerify = true
-		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-			var cur time.Time
-			if nowFn != nil {
-				cur = nowFn()
-			} else {
-				cur = time.Now()
-			}
-			return verifyServerCertChainWithoutHostname(cs.PeerCertificates, serverCAs, cur)
-		}
-		return cfg, nil
-	}
-	cfg.ServerName = host
-	return cfg, nil
-}
-
-func verifyServerCertChainWithoutHostname(certs []*x509.Certificate, roots *x509.CertPool, now time.Time) error {
-	if len(certs) == 0 {
-		return errors.New("discovery: server presented no TLS certificates")
-	}
-	interPool := x509.NewCertPool()
-	for _, c := range certs[1:] {
-		if c != nil {
-			interPool.AddCert(c)
-		}
-	}
-	_, err := certs[0].Verify(x509.VerifyOptions{
-		Roots:         roots,
-		Intermediates: interPool,
-		CurrentTime:   now,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	})
-	if err != nil {
-		return fmt.Errorf("discovery: server certificate chain/validity verification failed: %w", err)
-	}
-	return nil
+	}, nil
 }
 
 // ResolveDiscoveryCandidates evaluates discovery sources in strict REQ-DISC-02 / REQ-OLG-DISC-05.2 priority.
@@ -332,11 +289,7 @@ func ResolveDiscoveryCandidates(ctx context.Context, opts DiscoveryOptions) ([]D
 			appendIfValid(DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: ep})
 		}
 		if ep := strings.TrimSpace(lease.Option138); ep != "" {
-			appendIfValid(DiscoveryCandidate{
-				Source:             "dhcp_option_138",
-				Endpoint:           ep,
-				BypassIPValidation: opts.AllowOption138IPBypass,
-			})
+			appendIfValid(DiscoveryCandidate{Source: "dhcp_option_138", Endpoint: ep})
 		}
 	}
 
@@ -360,7 +313,9 @@ func ResolveDiscoveryCandidates(ctx context.Context, opts DiscoveryOptions) ([]D
 		return candidates, true, validLease, nil
 	}
 
-	if cdsEP, err := opts.QueryCDS(ctx, opts.Serial); err == nil && strings.TrimSpace(cdsEP) != "" {
+	if cdsEP, err := opts.QueryCDS(ctx, opts.Serial); err != nil {
+		return candidates, false, validLease, fmt.Errorf("CDS query failed: %w", err)
+	} else if strings.TrimSpace(cdsEP) != "" {
 		appendIfValid(DiscoveryCandidate{Source: "cds", Endpoint: strings.TrimSpace(cdsEP)})
 	}
 	return candidates, false, validLease, nil
@@ -413,7 +368,9 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 			next.AttemptedCandidates = nil
 			if estPending {
 				next.LastError = "EST_BOOTSTRAP_PENDING: operational credentials unavailable; CDS blocked"
-			} else if next.LastError == "" {
+			} else if err != nil {
+				next.LastError = err.Error()
+			} else {
 				next.LastError = "no discovery candidates available"
 			}
 			_ = saveDiscoveryState(opts.DiscoveryStatePath, next)
@@ -559,6 +516,9 @@ func queryCDSWithOperationalMTLS(ctx context.Context, opts DiscoveryOptions, ser
 	}
 	client := &http.Client{
 		Timeout: 15 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
 				Certificates: []tls.Certificate{cert},
@@ -567,7 +527,8 @@ func queryCDSWithOperationalMTLS(ctx context.Context, opts DiscoveryOptions, ser
 			},
 		},
 	}
-	endpoint := strings.TrimRight(opts.CDSBaseURL, "/") + "/" + url.PathEscape(serial)
+	cdsSerial := formatSerialForCDS(serial)
+	endpoint := strings.TrimRight(opts.CDSBaseURL, "/") + "/" + url.PathEscape(cdsSerial)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
@@ -582,15 +543,32 @@ func queryCDSWithOperationalMTLS(ctx context.Context, opts DiscoveryOptions, ser
 		return "", fmt.Errorf("CDS returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var payload struct {
-		Redirector string `json:"redirector"`
-		Controller string `json:"controller"`
-		Gateway    string `json:"gateway"`
-		Address    string `json:"address"`
+		ControllerEndpoint string `json:"controller_endpoint"`
+		Redirector         string `json:"redirector"`
+		Controller         string `json:"controller"`
+		Gateway            string `json:"gateway"`
+		Address            string `json:"address"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return "", fmt.Errorf("decode CDS response: %w", err)
 	}
-	return firstNonEmpty(payload.Controller, payload.Gateway, payload.Redirector, payload.Address), nil
+	return firstNonEmpty(payload.ControllerEndpoint, payload.Controller, payload.Gateway, payload.Redirector, payload.Address), nil
+}
+
+// formatSerialForCDS formats a 12-hex-character MAC-derived serial (e.g. "089798eeb450")
+// into colon-separated lowercase form ("08:97:98:ee:b4:50") as expected by the CDS API.
+func formatSerialForCDS(serial string) string {
+	s := strings.ToLower(strings.TrimSpace(serial))
+	if len(s) != 12 {
+		return strings.TrimSpace(serial)
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return strings.TrimSpace(serial)
+		}
+	}
+	return fmt.Sprintf("%s:%s:%s:%s:%s:%s", s[0:2], s[2:4], s[4:6], s[6:8], s[8:10], s[10:12])
 }
 
 func candidateKey(c DiscoveryCandidate) string {
@@ -662,73 +640,111 @@ func normalizeCandidateURL(endpoint string) (string, string, error) {
 		if pErr != nil || p < 1 || p > 65535 {
 			return "", "", fmt.Errorf("invalid candidate port %q in %q", portStr, endpoint)
 		}
+	} else {
+		u.Host = net.JoinHostPort(host, DefaultUCentralPort)
 	}
 	return u.String(), host, nil
 }
 
 // DefaultApplyDiscoveryCandidate updates ucentral-client's config.json (`cloud.url` and `cloud.tls.server_name`)
-// and restarts the running ucentral-client container if either the persisted config changed or the running
-// container is not yet initialized with the target URL. Docker inspection and restart failures are returned.
+// and restarts the running ucentral-client container under the shared PKI lifecycle lock.
+// If PKI lifecycle has blocked cloud onboarding or credentials are not ready, config updates and restarts are refused.
 func DefaultApplyDiscoveryCandidate(ctx context.Context, configPath, composeFile string, candidate DiscoveryCandidate) error {
+	return applyDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath, DefaultCloudStatePath, candidate)
+}
+
+func applyDiscoveryCandidateSerialized(ctx context.Context, configPath, composeFile, lockPath, cloudStatePath string, candidate DiscoveryCandidate) error {
 	targetURL, hostName, err := normalizeCandidateURL(candidate.Endpoint)
 	if err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(configPath)
-	if err != nil {
-		return fmt.Errorf("read ucentral config %q: %w", configPath, err)
+	if strings.TrimSpace(lockPath) == "" {
+		lockPath = DefaultLifecycleLockPath
 	}
-	var cfg map[string]any
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return fmt.Errorf("parse ucentral config %q: %w", configPath, err)
-	}
-	cloudMap, ok := cfg["cloud"].(map[string]any)
-	if !ok {
-		cloudMap = map[string]any{}
-		cfg["cloud"] = cloudMap
-	}
-	tlsMap, ok := cloudMap["tls"].(map[string]any)
-	if !ok {
-		tlsMap = map[string]any{}
-		cloudMap["tls"] = tlsMap
-	}
-	curURL, _ := cloudMap["url"].(string)
-	curSN, _ := tlsMap["server_name"].(string)
-	configChanged := curURL != targetURL || curSN != hostName
-	if configChanged {
-		cloudMap["url"] = targetURL
-		tlsMap["server_name"] = hostName
-
-		updated, err := json.MarshalIndent(cfg, "", "  ")
-		if err != nil {
+	return withAuthLock(lockPath, 10*time.Second, func() error {
+		if err := checkLifecycleAllowsDiscoveryApply(cloudStatePath); err != nil {
 			return err
 		}
-		if err := writeAtomicFile(configPath, append(updated, '\n'), 0o600); err != nil {
-			return fmt.Errorf("write ucentral config %q: %w", configPath, err)
+		raw, err := os.ReadFile(configPath)
+		if err != nil {
+			return fmt.Errorf("read ucentral config %q: %w", configPath, err)
 		}
-	}
+		var cfg map[string]any
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return fmt.Errorf("parse ucentral config %q: %w", configPath, err)
+		}
+		cloudMap, ok := cfg["cloud"].(map[string]any)
+		if !ok {
+			cloudMap = map[string]any{}
+			cfg["cloud"] = cloudMap
+		}
+		tlsMap, ok := cloudMap["tls"].(map[string]any)
+		if !ok {
+			tlsMap = map[string]any{}
+			cloudMap["tls"] = tlsMap
+		}
+		curURL, _ := cloudMap["url"].(string)
+		curSN, _ := tlsMap["server_name"].(string)
+		configChanged := curURL != targetURL || curSN != hostName
+		if configChanged {
+			cloudMap["url"] = targetURL
+			tlsMap["server_name"] = hostName
 
-	if strings.TrimSpace(composeFile) != "" {
-		st, iErr := inspectDockerUCentral(ctx, composeFile, 5*time.Second)
-		if iErr != nil {
-			return fmt.Errorf("inspect ucentral-client before apply: %w", iErr)
-		}
-		if st != nil && st.Running {
-			needsRestart := configChanged
-			if !needsRestart {
-				initURL, _, scanErr := readUCentralWSStatusFromDocker(ctx, st.ContainerID)
-				if scanErr != nil || initURL != targetURL {
-					needsRestart = true
-				}
+			updated, err := json.MarshalIndent(cfg, "", "  ")
+			if err != nil {
+				return err
 			}
-			if needsRestart {
-				rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-				defer cancel()
-				if out, rErr := exec.CommandContext(rCtx, "docker", "compose", "-f", composeFile, "restart", "ucentral-client").CombinedOutput(); rErr != nil {
-					return fmt.Errorf("restart ucentral-client after discovery update: %w (%s)", rErr, strings.TrimSpace(string(out)))
-				}
+			if err := writeAtomicFile(configPath, append(updated, '\n'), 0o600); err != nil {
+				return fmt.Errorf("write ucentral config %q: %w", configPath, err)
 			}
 		}
+
+		if strings.TrimSpace(composeFile) != "" {
+			st, iErr := inspectDockerUCentral(ctx, composeFile, 5*time.Second)
+			if iErr != nil {
+				return fmt.Errorf("inspect ucentral-client before apply: %w", iErr)
+			}
+			if st != nil && st.Running {
+				needsRestart := configChanged
+				if !needsRestart {
+					initURL, _, scanErr := readUCentralWSStatusFromDocker(ctx, st.ContainerID)
+					if scanErr != nil || initURL != targetURL {
+						needsRestart = true
+					}
+				}
+				if needsRestart {
+					rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+					defer cancel()
+					if out, rErr := exec.CommandContext(rCtx, "docker", "compose", "-f", composeFile, "restart", "ucentral-client").CombinedOutput(); rErr != nil {
+						return fmt.Errorf("restart ucentral-client after discovery update: %w (%s)", rErr, strings.TrimSpace(string(out)))
+					}
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func checkLifecycleAllowsDiscoveryApply(cloudStatePath string) error {
+	if strings.TrimSpace(cloudStatePath) == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(cloudStatePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("discovery: read lifecycle cloud state %q: %w", cloudStatePath, err)
+	}
+	var cs CloudStateRecord
+	if err := json.Unmarshal(raw, &cs); err != nil {
+		return fmt.Errorf("discovery: parse lifecycle cloud state %q: %w", cloudStatePath, err)
+	}
+	if cs.State == CloudStateEnrollmentBlocked || cs.State == CloudStateIsolationFailure {
+		return fmt.Errorf("discovery: blocked by PKI lifecycle state %q", cs.State)
+	}
+	if cs.CredentialsState != "" && cs.CredentialsState != CloudStateCredentialsReady {
+		return fmt.Errorf("discovery: operational credentials not ready (credentials_state=%q)", cs.CredentialsState)
 	}
 	return nil
 }
@@ -762,6 +778,25 @@ func DefaultCheckUCentralControllerOnline(ctx context.Context, composeFile, conf
 	return initURL == targetURL && strings.EqualFold(wsState, "connected"), nil
 }
 
+var ucentralLogCursor struct {
+	mu        sync.Mutex
+	cid       string
+	startedAt string
+	initURL   string
+	wsState   string
+	since     string
+}
+
+func resetUCentralLogCursor() {
+	ucentralLogCursor.mu.Lock()
+	defer ucentralLogCursor.mu.Unlock()
+	ucentralLogCursor.cid = ""
+	ucentralLogCursor.startedAt = ""
+	ucentralLogCursor.initURL = ""
+	ucentralLogCursor.wsState = ""
+	ucentralLogCursor.since = ""
+}
+
 func readUCentralWSStatusFromDocker(ctx context.Context, cid string) (string, string, error) {
 	inspCtx, cancelInsp := context.WithTimeout(ctx, 5*time.Second)
 	startedOut, inspErr := exec.CommandContext(inspCtx, "docker", "inspect", "--format", "{{.State.StartedAt}}", cid).Output()
@@ -771,9 +806,22 @@ func readUCentralWSStatusFromDocker(ctx context.Context, cid string) (string, st
 	}
 	startedAt := strings.TrimSpace(string(startedOut))
 
+	ucentralLogCursor.mu.Lock()
+	sameInstance := ucentralLogCursor.cid == cid && ucentralLogCursor.startedAt == startedAt && ucentralLogCursor.since != ""
+	since := startedAt
+	prevURL := ""
+	prevState := ""
+	if sameInstance {
+		since = ucentralLogCursor.since
+		prevURL = ucentralLogCursor.initURL
+		prevState = ucentralLogCursor.wsState
+	}
+	ucentralLogCursor.mu.Unlock()
+
+	scanStart := time.Now().UTC().Format(time.RFC3339Nano)
 	logArgs := []string{"logs"}
-	if startedAt != "" {
-		logArgs = append(logArgs, "--since", startedAt)
+	if since != "" {
+		logArgs = append(logArgs, "--since", since)
 	}
 	logArgs = append(logArgs, cid)
 	logCtx, cancelLog := context.WithTimeout(ctx, 10*time.Second)
@@ -787,10 +835,28 @@ func readUCentralWSStatusFromDocker(ctx context.Context, cid string) (string, st
 	if err := cmd.Start(); err != nil {
 		return "", "", fmt.Errorf("start docker logs ucentral-client: %w", err)
 	}
-	initURL, wsState := scanUCentralWSStatus(stdout)
+	newURL, newState := scanUCentralWSStatus(stdout)
 	if waitErr := cmd.Wait(); waitErr != nil {
 		return "", "", fmt.Errorf("docker logs ucentral-client: %w", waitErr)
 	}
+
+	initURL := prevURL
+	if newURL != "" {
+		initURL = newURL
+	}
+	wsState := prevState
+	if newState != "" {
+		wsState = newState
+	}
+
+	ucentralLogCursor.mu.Lock()
+	ucentralLogCursor.cid = cid
+	ucentralLogCursor.startedAt = startedAt
+	ucentralLogCursor.initURL = initURL
+	ucentralLogCursor.wsState = wsState
+	ucentralLogCursor.since = scanStart
+	ucentralLogCursor.mu.Unlock()
+
 	return initURL, wsState, nil
 }
 

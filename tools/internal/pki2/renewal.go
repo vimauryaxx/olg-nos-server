@@ -142,24 +142,43 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 		Sleep:             opts.Sleep,
 	}
 
-	// Phase 2: Record PREPARED in the transaction journal before switching active generation.
-	// Note: ReenrollFn validates the candidate before switching `current`; if ReenrollFn fails,
-	// active credentials and journal remain untouched.
+	// Phase 2: Stage new generation and durably persist PREPARED in the transaction journal
+	// strictly BEFORE switching the active `current` symlink.
+	var preparedSaved bool
+	var journal RotationJournal
+	estOpts.BeforeActivate = func(serial, candidateGen string) error {
+		journal = RotationJournal{
+			State:              JournalStatePrepared,
+			Generation:         candidateGen,
+			PreviousGeneration: prevGen,
+			Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+			Serial:             serial,
+			UpdatedAt:          opts.Now().UTC().Format(time.RFC3339),
+		}
+		if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+			return err
+		}
+		preparedSaved = true
+		return nil
+	}
+
 	res, err := opts.ReenrollFn(ctx, estOpts)
 	if err != nil {
 		return nil, fmt.Errorf("phase 1/3 reenroll: %w", err)
 	}
 	newGen := currentGenerationName(opts.DeviceCertsDir)
-	journal := RotationJournal{
-		State:              JournalStatePrepared,
-		Generation:         newGen,
-		PreviousGeneration: prevGen,
-		Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
-		Serial:             res.Serial,
-		UpdatedAt:          now.Format(time.RFC3339),
-	}
-	if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
-		return nil, err
+	if !preparedSaved {
+		journal = RotationJournal{
+			State:              JournalStatePrepared,
+			Generation:         newGen,
+			PreviousGeneration: prevGen,
+			Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+			Serial:             res.Serial,
+			UpdatedAt:          now.Format(time.RFC3339),
+		}
+		if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+			return nil, err
+		}
 	}
 
 	// Phase 3: Files installed (current symlink switched atomically by ReenrollOperational).
@@ -170,35 +189,45 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	}
 
 	// Phase 4: Dual-consumer probes (Probe 1: uCentral activation, Probe 2: VyOS guest readiness).
-	if opts.ProbeUCentral != nil {
-		if pErr := opts.ProbeUCentral(ctx, newGen); pErr != nil {
-			if errors.Is(pErr, ErrTransientProbeOutage) {
-				// Transient outage invariant: keep FILES_INSTALLED and do NOT roll back valid certs.
-				journal.LastError = pErr.Error()
-				journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
-				_ = saveRotationJournal(opts.JournalPath, journal)
-				return &journal, pErr
-			}
-			// Handshake rejection / revocation: immediate rollback to previous generation.
-			_ = rollbackToGeneration(opts.DeviceCertsDir, prevGen)
-			journal.State = JournalStateRollbackCompleted
-			journal.LastError = fmt.Sprintf("probe 1 rollback: %v", pErr)
-			journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
-			_ = saveRotationJournal(opts.JournalPath, journal)
-			return &journal, pErr
+	// Missing mandatory probe callbacks must never be treated as successful validation (do not COMMIT).
+	var missingProbes []string
+	if opts.ProbeUCentral == nil {
+		missingProbes = append(missingProbes, "ProbeUCentral")
+	}
+	if opts.ProbeGuestReadiness == nil {
+		missingProbes = append(missingProbes, "ProbeGuestReadiness")
+	}
+	if len(missingProbes) > 0 {
+		mErr := fmt.Errorf("missing mandatory consumer probes (%s); keeping %s instead of committing", strings.Join(missingProbes, ", "), JournalStateFilesInstalled)
+		journal.LastError = mErr.Error()
+		journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
+		fmt.Fprintf(os.Stderr, "pki2 renewal: %v\n", mErr)
+		var jErr error
+		if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+			jErr = fmt.Errorf("persist rotation journal %q: %w", opts.JournalPath, err)
+			fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR %v\n", jErr)
 		}
+		return &journal, errors.Join(mErr, jErr)
 	}
 
-	if opts.ProbeGuestReadiness != nil {
-		certPath := filepath.Join(opts.DeviceCertsDir, "operational.pem")
-		if gErr := opts.ProbeGuestReadiness(ctx, newGen, certPath); gErr != nil {
-			_ = rollbackToGeneration(opts.DeviceCertsDir, prevGen)
-			journal.State = JournalStateRollbackCompleted
-			journal.LastError = fmt.Sprintf("probe 2 guest readiness rollback: %v", gErr)
+	if pErr := opts.ProbeUCentral(ctx, newGen); pErr != nil {
+		if errors.Is(pErr, ErrTransientProbeOutage) {
+			// Transient outage invariant: keep FILES_INSTALLED and do NOT roll back valid certs.
+			journal.LastError = pErr.Error()
 			journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
-			_ = saveRotationJournal(opts.JournalPath, journal)
-			return &journal, gErr
+			if jErr := saveRotationJournal(opts.JournalPath, journal); jErr != nil {
+				fmt.Fprintf(os.Stderr, "pki2 renewal: failed to persist transient probe journal %q: %v\n", opts.JournalPath, jErr)
+				return &journal, errors.Join(pErr, jErr)
+			}
+			return &journal, pErr
 		}
+		// Handshake rejection / revocation: immediate rollback to previous generation.
+		return &journal, rollbackAndPersist(opts, &journal, prevGen, "probe 1", pErr)
+	}
+
+	certPath := filepath.Join(opts.DeviceCertsDir, "operational.pem")
+	if gErr := opts.ProbeGuestReadiness(ctx, newGen, certPath); gErr != nil {
+		return &journal, rollbackAndPersist(opts, &journal, prevGen, "probe 2 guest readiness", gErr)
 	}
 
 	// Commit transition.
@@ -206,9 +235,31 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	journal.LastError = ""
 	journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
 	if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+		fmt.Fprintf(os.Stderr, "pki2 renewal: failed to persist COMMITTED journal %q: %v\n", opts.JournalPath, err)
 		return &journal, err
 	}
 	return &journal, nil
+}
+
+func rollbackAndPersist(opts RenewalOptions, journal *RotationJournal, prevGen, label string, probeErr error) error {
+	rbErr := rollbackToGeneration(opts.DeviceCertsDir, prevGen)
+	if rbErr != nil {
+		// Keep FILES_INSTALLED (recoverable state); never report ROLLBACK_COMPLETED if rollback failed.
+		journal.State = JournalStateFilesInstalled
+		journal.LastError = fmt.Sprintf("%s rollback failed (%v): %v", label, rbErr, probeErr)
+		fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR %s rollback to %q failed: %v (probe error: %v)\n", label, prevGen, rbErr, probeErr)
+	} else {
+		journal.State = JournalStateRollbackCompleted
+		journal.LastError = fmt.Sprintf("%s rollback: %v", label, probeErr)
+		fmt.Fprintf(os.Stderr, "pki2 renewal: %s failed (%v); rolled back to %q\n", label, probeErr, prevGen)
+	}
+	journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
+	var jErr error
+	if err := saveRotationJournal(opts.JournalPath, *journal); err != nil {
+		jErr = fmt.Errorf("persist rotation journal %q: %w", opts.JournalPath, err)
+		fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR %v\n", jErr)
+	}
+	return errors.Join(probeErr, rbErr, jErr)
 }
 
 // RecoverPendingRotation implements REQ-OLG-REN-07.3 cold-boot crash recovery:

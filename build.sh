@@ -1715,11 +1715,19 @@ build_vyos() {
     local b_verify_status="not_applicable"
     LAST_TARBALL_SHA256=""
     LAST_TARBALL_VERIFIED=""
-    if [ -n "$b_local" ] && [ -d "${SCRIPT_DIR}/${b_local}" ]; then
+    if [ -n "$b_local" ]; then
+      local local_src_dir="$b_local"
+      [[ "$local_src_dir" != /* ]] && local_src_dir="${SCRIPT_DIR}/${local_src_dir}"
+      if [ ! -d "$local_src_dir" ] && [ -d "/host${local_src_dir}" ]; then
+        local_src_dir="/host${local_src_dir}"
+      fi
+      if [ ! -d "$local_src_dir" ]; then
+        err "VyOS binary '${b_name}' local_path not found: ${b_local} (checked ${local_src_dir})"
+      fi
       b_source_type="local"
       b_prov_commit="local"
-      log "Using local repository for ${b_name} from ${SCRIPT_DIR}/${b_local}..."
-      cp -r "${SCRIPT_DIR}/${b_local}"/* "$b_src_dir/"
+      log "Using local repository for ${b_name} from ${local_src_dir}..."
+      cp -r "${local_src_dir}"/* "$b_src_dir/"
     elif [ -n "$b_repo" ]; then
       b_source_type="git"
       [ -z "$b_ref" ] && b_ref="main"

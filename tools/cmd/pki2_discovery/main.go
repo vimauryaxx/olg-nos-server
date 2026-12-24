@@ -31,7 +31,6 @@ func runCLI(args []string) int {
 	deviceDir := fs.String("device-dir", pki2.DefaultDeviceCertsDir, "Operational certificates directory")
 	clientCfgPath := fs.String("client-config", pki2.DefaultClientConfigPath, "uCentral client config.json path")
 	composeFile := fs.String("compose-file", pki2.DefaultComposeFilePath, "Docker compose file path")
-	allowOpt138Bypass := fs.Bool("allow-option138-ip-bypass", false, "Explicitly bypass IP-SAN verification for Option 138 IP gateways")
 	pollInterval := fs.Duration("poll-interval", 30*time.Second, "Discovery FSM poll interval")
 
 	if err := fs.Parse(args); err != nil {
@@ -78,7 +77,6 @@ func runCLI(args []string) int {
 			DeviceCertsDir:         *deviceDir,
 			ClientConfigPath:       *clientCfgPath,
 			ComposeFile:            activeCompose,
-			AllowOption138IPBypass: *allowOpt138Bypass,
 			ApplyCandidate: func(cCtx context.Context, cand pki2.DiscoveryCandidate) error {
 				return pki2.DefaultApplyDiscoveryCandidate(cCtx, *clientCfgPath, activeCompose, cand)
 			},
